@@ -3,9 +3,16 @@ import sqlite3
 import subprocess
 import sys
 import os
+import shutil
 import urllib.request
+from contextlib import closing
+from main import init_db, atomic_write
+import main as engine
+import copy_jobs
+import runtime
 from pathlib import Path
 
+from gui_batch import BatchControls
 from PySide6.QtCore import Qt, QTimer, QProcess
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -15,7 +22,7 @@ from PySide6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget, QComboBox, QProgressBar, QSpinBox, QCheckBox, QSizePolicy
 )
 
-ROOT = Path(__file__).resolve().parent
+ROOT = runtime.STATE
 DB_PATH = ROOT / "data" / "aisorter.db"
 CONFIG_PATH = ROOT / "config.json"
 GUI_SETTINGS_PATH = ROOT / "data" / "gui_settings.json"
@@ -54,7 +61,7 @@ class ClassicTitleBar(QWidget):
         self.drag_pos = None
 
 
-class SorterWindow(QMainWindow):
+class SorterWindow(BatchControls, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("LFS - LLM File Sorter")
@@ -63,6 +70,7 @@ class SorterWindow(QMainWindow):
         self.config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         self.watch_process = None
         self.scan_process = None
+        self.action_process = None
         self.gui_settings = json.loads(GUI_SETTINGS_PATH.read_text(encoding="utf-8")) if GUI_SETTINGS_PATH.exists() else {}
         self.setStyleSheet("""
             QWidget { font-family: 'Tahoma'; font-size: 13px; color: #000000; }
@@ -99,10 +107,14 @@ class SorterWindow(QMainWindow):
         """)
         self.build_ui()
         QTimer.singleShot(0, self.refresh)
+        QTimer.singleShot(0, self.check_recovery)
         QTimer.singleShot(100, self.update_services)
         self.service_timer = QTimer(self)
         self.service_timer.timeout.connect(self.update_services)
         self.service_timer.start(5000)
+        self.watch_timer = QTimer(self); self.watch_timer.timeout.connect(self.check_watch); self.watch_timer.start(2000)
+        self.progress_timer = QTimer(self); self.progress_timer.timeout.connect(self.update_progress_time); self.progress_timer.start(1000)
+        self.last_db_state = None
 
     def card(self, layout):
         frame = QFrame(); frame.setObjectName("card"); frame.setLayout(layout); return frame
@@ -121,13 +133,14 @@ class SorterWindow(QMainWindow):
 
         content = QWidget(); main = QVBoxLayout(content); main.setContentsMargins(12, 0, 0, 0)
         header = QHBoxLayout(); h = QLabel("LFS"); h.setStyleSheet("font-size:25px;font-weight:bold;color:#153d70")
-        self.watch_label = QLabel("●  감시 중"); self.watch_label.setStyleSheet("color:#006000;background:#c0c0c0;border:2px solid;border-color:#808080 #ffffff #ffffff #808080;padding:4px 10px;font-weight:bold")
+        self.watch_label = QLabel("●  감시 중지"); self.watch_label.setStyleSheet("color:#006000;background:#c0c0c0;border:2px solid;border-color:#808080 #ffffff #ffffff #808080;padding:4px 10px;font-weight:bold")
         header.addWidget(h); header.addWidget(self.watch_label); header.addStretch(); main.addLayout(header)
 
         paths = QGridLayout()
         self.path_edits = []
-        defaults = [self.gui_settings.get("input_dir", str(Path.home()/"Downloads")), self.gui_settings.get("staging_dir", str(ROOT/"staging")), self.gui_settings.get("output_dir", str(ROOT/"정리된파일"))]
-        for row, label, default in [(0,"감시할 다운로드 폴더",defaults[0]),(1,"임시 처리 폴더",defaults[1]),(2,"분류 저장 폴더",defaults[2])]:
+        default_output = (Path.home() / "Documents" / "LFS-정리된파일") if runtime.FROZEN else ROOT / "정리된파일"
+        defaults = [self.gui_settings.get("input_dir", str(Path.home()/"Downloads")), self.gui_settings.get("staging_dir", str(ROOT/"data"/"text_cache")), self.gui_settings.get("output_dir", str(default_output))]
+        for row, label, default in [(0,"감시할 다운로드 폴더",defaults[0]),(1,"텍스트 캐시 폴더",defaults[1]),(2,"분류 저장 폴더",defaults[2])]:
             paths.addWidget(QLabel(label), row, 0); edit = QLineEdit(default); self.path_edits.append(edit); paths.addWidget(edit,row,1)
             button = QPushButton("폴더 선택"); button.clicked.connect(lambda _, e=edit: self.choose_folder(e)); paths.addWidget(button,row,2)
         services = QVBoxLayout(); self.ollama_label = QLabel(); self.tesseract_label = QLabel(); self.ollama_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter); self.tesseract_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter); services.addWidget(self.ollama_label); services.addWidget(self.tesseract_label)
@@ -153,10 +166,13 @@ class SorterWindow(QMainWindow):
 
         filter_row = QHBoxLayout(); filter_row.addWidget(QLabel("표시:")); self.filter_combo = QComboBox(); self.filter_combo.addItems(["전체", "분류 완료", "검토 필요", "승인 완료"]); self.filter_combo.currentIndexChanged.connect(self.refresh); filter_row.addWidget(self.filter_combo); filter_row.addStretch(); self.delete_button = QPushButton("기록 삭제"); self.delete_button.setToolTip("원본 파일은 유지하고 선택한 분류 기록만 삭제합니다."); self.delete_button.clicked.connect(self.delete_records); filter_row.addWidget(self.delete_button); main.addLayout(filter_row)
         splitter = QSplitter(Qt.Horizontal)
-        left = QWidget(); left_layout = QVBoxLayout(left); left_layout.addWidget(QLabel("파일 목록 (Ctrl/Shift로 여러 개 선택 가능)")); self.table = QTableWidget(0,6); self.table.setHorizontalHeaderLabels(["ID","파일명","AI 분류","신뢰도","상태","근거"]); self.table.setSelectionBehavior(QTableWidget.SelectRows); self.table.setSelectionMode(QTableWidget.ExtendedSelection); self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.itemSelectionChanged.connect(self.show_selected); self.table.horizontalHeader().setStretchLastSection(False); self.table.setStyleSheet("QTableWidget { background:white; color:#000000; border:2px solid; border-color:#808080 #ffffff #ffffff #808080; gridline-color:#c0c0c0; selection-background-color:#000080; selection-color:#ffffff; } QTableWidget::item:selected { background:#000080; color:#ffffff; }"); left_layout.addWidget(self.table); splitter.addWidget(left)
+        left = QWidget(); left_layout = QVBoxLayout(left); left_layout.addWidget(QLabel("파일 목록 (Ctrl/Shift로 여러 개 선택 가능)")); self.table = QTableWidget(0,6); self.table.setHorizontalHeaderLabels(["ID","파일명","AI 분류","신뢰도","상태","근거"]); self.table.setEditTriggers(QTableWidget.NoEditTriggers); self.table.setSelectionBehavior(QTableWidget.SelectRows); self.table.setSelectionMode(QTableWidget.ExtendedSelection); self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.itemSelectionChanged.connect(self.show_selected); self.table.horizontalHeader().setStretchLastSection(False); self.table.setStyleSheet("QTableWidget { background:white; color:#000000; border:2px solid; border-color:#808080 #ffffff #ffffff #808080; gridline-color:#c0c0c0; selection-background-color:#000080; selection-color:#ffffff; } QTableWidget::item:selected { background:#000080; color:#ffffff; }"); left_layout.addWidget(self.table); splitter.addWidget(left)
         right = QWidget(); right_layout = QVBoxLayout(right); right_layout.addWidget(QLabel("선택 파일 미리보기")); self.preview = QTextEdit(); self.preview.setReadOnly(True); self.preview.setPlaceholderText("왼쪽 목록에서 파일을 선택하면 내용과 분류 근거가 표시됩니다."); right_layout.addWidget(self.preview); splitter.addWidget(right); splitter.setSizes([850,420]); main.addWidget(splitter,1)
 
-        actions = QHBoxLayout(); self.refresh_button = QPushButton("새로고침"); self.refresh_button.setToolTip("분류 결과를 다시 읽습니다."); self.refresh_button.clicked.connect(self.refresh); self.scan_button = QPushButton("스캔 시작"); self.scan_button.setObjectName("primary"); self.scan_button.setToolTip("감시 폴더의 새 파일을 즉시 분석합니다."); self.scan_button.clicked.connect(self.scan); self.watch_button = QPushButton("감시 중지"); self.watch_button.setToolTip("다운로드 폴더 감시를 켜거나 끕니다."); self.watch_button.clicked.connect(self.toggle_watch); revise = QPushButton("분류 수정"); revise.setToolTip("선택한 파일의 카테고리를 바꿉니다."); revise.clicked.connect(self.revise); approve = QPushButton("선택 승인"); approve.setObjectName("primary"); approve.setToolTip("선택 파일을 지정 저장 폴더로 복사합니다."); approve.clicked.connect(self.approve); undo = QPushButton("되돌리기"); undo.setToolTip("마지막 승인 복사를 되돌립니다."); undo.clicked.connect(self.undo); actions.addWidget(self.scan_button); actions.addWidget(self.watch_button); actions.addStretch(); actions.addWidget(revise); actions.addWidget(approve); actions.addWidget(undo)
+        actions = QHBoxLayout(); self.refresh_button = QPushButton("새로고침"); self.refresh_button.setToolTip("분류 결과를 다시 읽습니다."); self.refresh_button.clicked.connect(self.refresh); self.scan_button = QPushButton("스캔 시작"); self.scan_button.setObjectName("primary"); self.scan_button.setToolTip("감시 폴더의 새 파일을 즉시 분석합니다."); self.scan_button.clicked.connect(self.scan); self.watch_button = QPushButton("감시 시작"); self.watch_button.setToolTip("다운로드 폴더 감시를 켜거나 끕니다."); self.watch_button.clicked.connect(self.toggle_watch); revise = QPushButton("분류 수정"); revise.setToolTip("선택한 파일의 카테고리를 바꿉니다."); revise.clicked.connect(self.revise); approve = QPushButton("선택 승인"); approve.setObjectName("primary"); approve.setToolTip("선택 파일을 지정 저장 폴더로 복사합니다."); approve.clicked.connect(self.approve); undo = QPushButton("되돌리기"); undo.setToolTip("마지막 승인 복사를 되돌립니다."); undo.clicked.connect(self.undo); actions.addWidget(self.scan_button); actions.addWidget(self.watch_button); actions.addStretch(); actions.addWidget(revise); actions.addWidget(approve); actions.addWidget(undo)
+        recovery = QPushButton("복사 복구")
+        recovery.clicked.connect(self.recover_copies); actions.addWidget(recovery)
+        operations = QPushButton("운영 도구"); operations.clicked.connect(self.operations_dialog); actions.addWidget(operations)
         filter_row.insertWidget(filter_row.count(), self.refresh_button)
         for button in (self.delete_button, self.refresh_button, self.scan_button, self.watch_button, revise, approve, undo):
             button.setStyleSheet("QPushButton { padding: 6px 12px; border: 2px solid; border-radius: 0px; border-color: #ffffff #404040 #404040 #ffffff; background: #c0c0c0; color: #000000; font-weight: normal; } QPushButton:pressed { border-color: #404040 #ffffff #ffffff #404040; background: #c0c0c0; font-weight: normal; }")
@@ -170,43 +186,68 @@ class SorterWindow(QMainWindow):
         panel = QWidget(); layout = QVBoxLayout(panel); layout.setContentsMargins(12, 0, 0, 0)
         title = QLabel("⚙ 설정"); title.setStyleSheet("font-size:25px;font-weight:bold;color:#153d70"); layout.addWidget(title)
         folder_box = QGridLayout(); folder_box.addWidget(QLabel("폴더 설정"), 0, 0, 1, 3)
-        for i, label in enumerate(["감시할 다운로드 폴더", "임시 처리 폴더", "분류 저장 폴더"], 1):
+        for i, label in enumerate(["감시할 다운로드 폴더", "텍스트 캐시 폴더", "분류 저장 폴더"], 1):
             folder_box.addWidget(QLabel(label), i, 0); edit = QLineEdit(self.path_edits[i-1].text()); self.settings_path_edits = getattr(self, "settings_path_edits", []) + [edit]; folder_box.addWidget(edit, i, 1)
             button = QPushButton("폴더 선택"); button.clicked.connect(lambda _, e=edit: self.choose_folder(e)); folder_box.addWidget(button, i, 2)
         layout.addWidget(self.card(folder_box))
-        ai = QGridLayout(); ai.addWidget(QLabel("AI 및 OCR"), 0, 0, 1, 2); ai.addWidget(QLabel("사용 모델"),1,0); self.settings_model_combo=QComboBox(); self.settings_model_combo.addItems([self.model_combo.itemText(i) for i in range(self.model_combo.count())]); self.settings_model_combo.setCurrentIndex(self.model_combo.currentIndex()); self.settings_model_combo.currentIndexChanged.connect(lambda i: self.model_combo.setCurrentIndex(i)); ai.addWidget(self.settings_model_combo,1,1)
-        ai.addWidget(QLabel("검토 기준 신뢰도"),2,0); self.threshold_spin=QSpinBox(); self.threshold_spin.setRange(50,100); self.threshold_spin.setSuffix("%"); self.threshold_spin.setValue(round(self.config.get("fallback_threshold",.85)*100)); ai.addWidget(self.threshold_spin,2,1)
-        self.ocr_check=QCheckBox("스캔 PDF 자동 OCR 사용"); self.ocr_check.setChecked(True); ai.addWidget(self.ocr_check,3,0,1,2); ai.addWidget(QLabel("OCR 최대 페이지"),4,0); self.ocr_pages=QSpinBox(); self.ocr_pages.setRange(1,50); self.ocr_pages.setValue(5); ai.addWidget(self.ocr_pages,4,1); layout.addWidget(self.card(ai))
-        scan = QVBoxLayout(); scan.addWidget(QLabel("스캔 동작")); self.skip_duplicate=QCheckBox("이미 처리한 파일 건너뛰기"); self.skip_duplicate.setChecked(True); self.skip_done=QCheckBox("분류 완료 파일 건너뛰기"); self.skip_done.setChecked(True); self.background=QCheckBox("백그라운드로 실행"); self.background.setChecked(True)
+        ai = QGridLayout(); ai.addWidget(QLabel("AI 및 OCR"), 0, 0, 1, 2); ai.addWidget(QLabel("사용 모델"),1,0); self.settings_model_combo=QComboBox(); self.sync_settings_models(); ai.addWidget(self.settings_model_combo,1,1)
+        ai.addWidget(QLabel("검토 기준 신뢰도"),2,0); self.threshold_spin=QSpinBox(); self.threshold_spin.setRange(50,100); self.threshold_spin.setSuffix("%"); self.threshold_spin.setValue(round(self.config.get("review_threshold",.90)*100)); ai.addWidget(self.threshold_spin,2,1)
+        self.ocr_check=QCheckBox("스캔 PDF 자동 OCR 사용"); self.ocr_check.setChecked(self.config.get("ocr_enabled", True)); ai.addWidget(self.ocr_check,3,0,1,2); ai.addWidget(QLabel("OCR 최대 페이지"),4,0); self.ocr_pages=QSpinBox(); self.ocr_pages.setRange(1,50); self.ocr_pages.setValue(self.config.get("ocr_max_pages",20)); ai.addWidget(self.ocr_pages,4,1); layout.addWidget(self.card(ai))
+        self.cache_check = QCheckBox("본문 텍스트를 디스크에 캐시 (민감 정보 포함)"); self.cache_check.setChecked(self.config.get("cache_text", False)); ai.addWidget(self.cache_check, 5, 0, 1, 2)
+        scan = QVBoxLayout(); scan.addWidget(QLabel("스캔 동작")); self.skip_duplicate=QCheckBox("이번 스캔의 동일 내용 파일 건너뛰기"); self.skip_duplicate.setChecked(self.config.get("skip_duplicates", True)); self.skip_done=QCheckBox("이전 분류 완료 파일 건너뛰기"); self.skip_done.setChecked(self.config.get("skip_completed", True)); self.background=QCheckBox("백그라운드로 실행"); self.background.setChecked(True); self.background.setEnabled(False)
         for box in (self.skip_duplicate,self.skip_done,self.background): scan.addWidget(box)
         layout.addWidget(self.card(scan)); layout.addStretch(); buttons=QHBoxLayout(); save=QPushButton("저장"); save.setObjectName("primary"); save.clicked.connect(self.save_settings_page); reset=QPushButton("기본값 복원"); reset.clicked.connect(self.reset_settings_page); cancel=QPushButton("취소"); cancel.clicked.connect(lambda: self.change_page(0)); buttons.addStretch(); buttons.addWidget(save); buttons.addWidget(reset); buttons.addWidget(cancel); layout.addLayout(buttons); return panel
 
     def change_page(self, row):
         is_settings = row == 2
+        if is_settings:
+            for edit, source in zip(self.settings_path_edits, self.path_edits): edit.setText(source.text())
+            self.sync_settings_models()
+            self.threshold_spin.setValue(round(self.config.get("review_threshold", .90)*100))
+            self.cache_check.setChecked(self.config.get("cache_text", False))
+            self.ocr_check.setChecked(self.config.get("ocr_enabled", True))
+            self.ocr_pages.setValue(self.config.get("ocr_max_pages", 20))
+            self.skip_duplicate.setChecked(self.config.get("skip_duplicates", True))
+            self.skip_done.setChecked(self.config.get("skip_completed", True))
         self.dashboard_content.setVisible(not is_settings); self.settings_panel.setVisible(is_settings)
 
     def save_settings_page(self):
-        self.config["fallback_threshold"] = self.threshold_spin.value() / 100
+        self.config["review_threshold"] = self.threshold_spin.value() / 100
+        self.config["cache_text"] = self.cache_check.isChecked()
+        self.config["ocr_enabled"] = self.ocr_check.isChecked()
+        self.config["ocr_max_pages"] = self.ocr_pages.value()
+        self.config["skip_duplicates"] = self.skip_duplicate.isChecked()
+        self.config["skip_completed"] = self.skip_done.isChecked()
+        index = self.model_combo.findData(self.settings_model_combo.currentData())
+        if index >= 0: self.model_combo.setCurrentIndex(index)
         for source, target in zip(self.settings_path_edits, self.path_edits): target.setText(source.text())
-        CONFIG_PATH.write_text(json.dumps(self.config, ensure_ascii=False, indent=2), encoding="utf-8"); self.save_settings(); self.statusBar().showMessage("설정을 저장했습니다.")
+        atomic_write(CONFIG_PATH, json.dumps(self.config, ensure_ascii=False, indent=2)); self.save_settings(); self.statusBar().showMessage("설정을 저장했습니다.")
 
     def reset_settings_page(self):
-        self.threshold_spin.setValue(85); self.ocr_pages.setValue(5); self.ocr_check.setChecked(True); self.skip_duplicate.setChecked(True); self.skip_done.setChecked(True); self.background.setChecked(True)
+        self.threshold_spin.setValue(90); self.ocr_pages.setValue(20); self.ocr_check.setChecked(True); self.cache_check.setChecked(False); self.skip_duplicate.setChecked(True); self.skip_done.setChecked(True); self.background.setChecked(True)
 
     def choose_folder(self, edit):
         folder = QFileDialog.getExistingDirectory(self, "폴더 선택", edit.text())
-        if folder: edit.setText(folder); self.save_settings()
+        if folder: edit.setText(folder)
+
+    def sync_settings_models(self):
+        self.settings_model_combo.clear()
+        for i in range(self.model_combo.count()):
+            self.settings_model_combo.addItem(self.model_combo.itemText(i), self.model_combo.itemData(i))
+        self.settings_model_combo.setCurrentIndex(self.model_combo.currentIndex())
 
     def update_services(self):
         try:
-            with urllib.request.urlopen(self.config.get("ollama_endpoint", "http://127.0.0.1:11434") + "/api/tags", timeout=1):
-                ollama_ok = True
+            info = engine.local_ollama.request(dict(self.config, request_timeout_seconds=1), "/api/tags")
+            models = {item["name"] for item in info["models"]}
+            selected = self.config.get("ollama_model", "")
+            ollama_ok = selected in self.config.get("allowed_local_models", []) and (selected in models or selected + ":latest" in models)
         except Exception:
             ollama_ok = False
-        tesseract_ok = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe").exists()
+        tesseract_ok = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe").exists() or bool(shutil.which("tesseract"))
         ollama_dot = "#008000" if ollama_ok else "#c00000"
         tesseract_dot = "#008000" if tesseract_ok else "#c00000"
-        self.ollama_label.setText(f"Ollama (AI 분석)  <span style='color:{ollama_dot}'>●</span> {('연결됨' if ollama_ok else '연결 안 됨')}")
+        self.ollama_label.setText(f"Ollama (AI 분석)  <span style='color:{ollama_dot}'>●</span> {('모델 준비됨' if ollama_ok else '연결 또는 모델 확인 필요')}")
         self.tesseract_label.setText(f"Tesseract OCR  <span style='color:{tesseract_dot}'>●</span> {('연결됨' if tesseract_ok else '연결 안 됨')}")
         self.ollama_label.setStyleSheet("color:#000000;font-weight:normal")
         self.tesseract_label.setStyleSheet("color:#000000;font-weight:normal")
@@ -215,39 +256,61 @@ class SorterWindow(QMainWindow):
         current = self.config.get("ollama_model", "")
         models = []
         try:
-            result = subprocess.run(["ollama", "list"], capture_output=True, text=True, encoding="utf-8", timeout=2)
-            models = [line.split()[0] for line in result.stdout.splitlines()[1:] if line.strip()]
-        except (OSError, subprocess.SubprocessError):
+            info = engine.local_ollama.request(dict(self.config, request_timeout_seconds=2), "/api/tags")
+            models = [item["name"] for item in info["models"]]
+        except (OSError, ValueError, KeyError, TypeError):
             pass
         if current and current not in models: models.insert(0, current)
-        for model in models:
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        for model in dict.fromkeys(m for m in models if m in self.config.get("allowed_local_models", ["qwen3:4b"])):
             display = "Qwen3.5-9B" if "DeepSeek-V4-Pro-Qwen3.5-9B" in model else ("Qwen3-4B" if model == "qwen3:4b" else model)
             self.model_combo.addItem(display, model)
         index = max(0, self.model_combo.findData(current)); self.model_combo.setCurrentIndex(index)
+        self.model_combo.blockSignals(False)
+        self.sync_settings_models()
 
     def model_changed(self):
         model = self.model_combo.currentData()
         if not model: return
         self.config["ollama_model"] = model
-        CONFIG_PATH.write_text(json.dumps(self.config, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write(CONFIG_PATH, json.dumps(self.config, ensure_ascii=False, indent=2))
         self.save_settings()
+        if hasattr(self, "settings_model_combo"): self.sync_settings_models()
 
     def save_settings(self):
         if not hasattr(self, "path_edits"): return
+        cache_dir = self.path_edits[1].text()
+        if cache_dir and self.config.get("cache_dir") != cache_dir:
+            self.config["cache_dir"] = cache_dir
+            atomic_write(CONFIG_PATH, json.dumps(self.config, ensure_ascii=False, indent=2))
         GUI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        GUI_SETTINGS_PATH.write_text(json.dumps({"input_dir": self.path_edits[0].text(), "staging_dir": self.path_edits[1].text(), "output_dir": self.path_edits[2].text()}, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write(GUI_SETTINGS_PATH, json.dumps({"input_dir": self.path_edits[0].text(), "staging_dir": self.path_edits[1].text(), "output_dir": self.path_edits[2].text()}, ensure_ascii=False, indent=2))
 
     def closeEvent(self, event):
+        if self.scan_process and self.scan_process.state() != QProcess.NotRunning:
+            if getattr(self, "queue_id", None) and not self.action_process:
+                self.run_cli(["queue", "pause", "--job", self.queue_id])
+            QMessageBox.information(self, "알림", "현재 파일 처리 후 작업을 일시정지합니다. 종료 상태를 확인한 뒤 창을 닫으세요.")
+            event.ignore(); return
+        if self.action_process and self.action_process.state() != QProcess.NotRunning:
+            QMessageBox.information(self, "알림", "파일 작업이 끝난 후 프로그램을 종료하세요.")
+            event.ignore(); return
         self.save_settings()
-        if self.watch_process and self.watch_process.poll() is None: self.watch_process.terminate()
-        if self.scan_process and self.scan_process.state() != QProcess.NotRunning: self.scan_process.kill()
+        if self.watch_process and self.watch_process.poll() is None:
+            self.watch_process.terminate()
+            try: self.watch_process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.watch_process.kill(); self.watch_process.wait()
         event.accept()
 
     def db(self):
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True); db = sqlite3.connect(DB_PATH); db.row_factory = sqlite3.Row; return db
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True); db = sqlite3.connect(DB_PATH); db.row_factory = sqlite3.Row; return closing(db)
 
     def refresh(self):
-        with self.db() as db: rows = db.execute("SELECT id,source_path,category,confidence,status,reason,error FROM classifications ORDER BY id DESC").fetchall()
+        with self.db() as db: rows = db.execute("""SELECT id,source_path,category,confidence,status,reason,error
+            FROM classifications WHERE id IN (SELECT MAX(id) FROM classifications GROUP BY source_path)
+            ORDER BY id DESC""").fetchall()
         counts = {"CLASSIFIED":0,"REVIEW_REQUIRED":0,"CONFIRMED":0}
         wanted = {"전체": None, "분류 완료": "CLASSIFIED", "검토 필요": "REVIEW_REQUIRED", "승인 완료": "CONFIRMED"}[self.filter_combo.currentText()] if hasattr(self, "filter_combo") else None
         rows = [row for row in rows if wanted is None or row["status"] == wanted]
@@ -279,7 +342,27 @@ class SorterWindow(QMainWindow):
         if row < 0: return
         values = [self.table.item(row,c).text() for c in range(self.table.columnCount())]
         record_id = int(values[0]); source = None
-        with self.db() as db: record = db.execute("SELECT source_path FROM classifications WHERE id=?", (record_id,)).fetchone(); source = record["source_path"] if record else None
+        with self.db() as db: record = db.execute("SELECT source_path,file_hash,analysis_json FROM classifications WHERE id=?", (record_id,)).fetchone(); source = record["source_path"] if record else None
+        analysis = json.loads(record["analysis_json"] or "{}") if record else {}
+        extraction = analysis.get("extraction", {})
+        details = f"분석 구간: {analysis.get('segments', '-')} / PDF 페이지: {extraction.get('pages', '-')}\n"
+        if extraction:
+            details += f"OCR 처리: {len(extraction.get('ocr_pages', []))} / 미처리: {len(extraction.get('skipped_pages', []))}\n"
+        spans = analysis.get("evidence_spans", [])
+        if source and spans:
+            try:
+                path = Path(source)
+                if path.stat().st_size <= 20 * 1024 * 1024 and engine.file_hash(path) == record["file_hash"]:
+                    if path.suffix.lower() == ".pdf":
+                        if extraction.get("ocr_pages"): raw = ""
+                        else:
+                            import pymupdf
+                            with pymupdf.open(path) as doc: raw = "\n".join(page.get_text() for page in doc)
+                    else: raw = engine.extract_text(path, self.config)
+                    excerpts = [raw[a:b][:160] for a, b in spans[:3] if 0 <= a < b <= len(raw)]
+                    if excerpts: details += "원문 근거\n" + "\n".join(excerpts) + "\n"
+            except (OSError, ValueError, RuntimeError, ImportError):
+                details += "원문 근거 미리보기를 확인할 수 없습니다.\n"
         content = ""
         preview_status = values[4]
         if source and Path(source).exists():
@@ -290,7 +373,7 @@ class SorterWindow(QMainWindow):
                 elif source_path.suffix.lower() == ".pdf":
                     import pymupdf
                     with pymupdf.open(source_path) as document:
-                        content = "\n".join(page.get_text() for page in document[:3])[:3000]
+                        content = "\n".join(document[i].get_text() for i in range(min(3, len(document))))[:3000]
                     if not content.strip():
                         content = "(스캔 PDF입니다. OCR은 백그라운드 분류 작업에서만 실행됩니다.)"
                 else:
@@ -299,54 +382,104 @@ class SorterWindow(QMainWindow):
                 if len(content) >= 800:
                     content = content[:800].rstrip() + "\n... (미리보기는 앞부분만 표시됩니다.)"
             except Exception as exc: content = f"미리보기 불가: {exc}"
-        self.preview.setPlainText(f"파일: {values[1]}\n경로: {source or '-'}\n분류: {values[2]}\n신뢰도: {values[3]}\n상태: {values[4]}\n\n분류 근거:\n{values[5]}\n\n--- 파일 내용 미리보기 ---\n{content or '(추출 가능한 내용이 없습니다.)'}")
+        self.preview.setPlainText(f"파일: {values[1]}\n경로: {source or '-'}\n분류: {values[2]}\n신뢰도: {values[3]}\n상태: {values[4]}\n{details}\n분류 근거:\n{values[5]}\n\n--- 파일 내용 미리보기 ---\n{content or '(추출 가능한 내용이 없습니다.)'}")
 
-    def scan(self):
-        if self.scan_process and self.scan_process.state() != QProcess.NotRunning:
-            self.scan_process.kill(); self.scan_process = None; self.scan_button.setText("스캔 시작"); self.progress_title.setText("스캔 중지됨"); self.statusBar().showMessage("스캔을 중지했습니다."); return
-        input_path = Path(self.path_edits[0].text())
-        total = sum(1 for path in input_path.rglob("*") if path.is_file() and path.suffix.lower() in self.config["input_extensions"]) if input_path.is_dir() else 0
-        self.scan_total = total; self.scan_done = 0; self.scan_title_time = __import__("time").monotonic()
-        self.progress_title.setText("스캔 진행 중"); self.progress_count.setText(f"처리 파일: 0 / {total}"); self.progress_bar.setValue(0); self.progress_current.setText("현재 처리 파일: 준비 중...")
-        self.scan_process = QProcess(self); self.scan_process.setWorkingDirectory(str(ROOT))
-        python_exe = Path(sys.executable).with_name("python.exe")
-        self.scan_process.setProgram(str(python_exe if python_exe.exists() else sys.executable))
-        self.scan_process.setArguments([str(ROOT/"main.py"), "scan", "--input", self.path_edits[0].text()])
-        self.scan_process.readyReadStandardOutput.connect(self.scan_output); self.scan_process.readyReadStandardError.connect(self.scan_output); self.scan_process.errorOccurred.connect(self.scan_error); self.scan_process.finished.connect(self.scan_finished)
-        self.scan_process.start(); self.scan_button.setText("스캔 중지"); self.statusBar().showMessage("스캔 준비 중...")
+    def recover_copies(self):
+        jobs = copy_jobs.pending(engine)
+        if not jobs: return QMessageBox.information(self, "복사 복구", "미완료 복사 작업이 없습니다.")
+        choices = [f"{r['job_id']} | {r['stage']} | {Path(r['destination']).name}" for r in jobs]
+        selected, ok = QInputDialog.getItem(self, "복사 복구", "작업 선택", choices, 0, False)
+        if not ok: return
+        action, ok = QInputDialog.getItem(self, "복사 복구", "작업 선택", ["resume", "confirm", "abandon"], 0, False)
+        if not ok: return
+        if QMessageBox.question(self, "복사 복구", "선택한 작업을 실행할까요? abandon은 해당 임시 파일을 삭제합니다.") == QMessageBox.Yes:
+            job = jobs[choices.index(selected)]["job_id"]
+            self.run_cli(["recover", "--job", job, "--action", action])
 
-    def scan_error(self, error):
-        self.scan_button.setText("스캔 시작")
-        self.statusBar().showMessage(f"스캔 실행 오류: {self.scan_process.errorString() if self.scan_process else error}")
-
-    def scan_output(self):
-        if not self.scan_process: return
-        text = bytes(self.scan_process.readAllStandardOutput()).decode("utf-8", errors="replace")
-        text += bytes(self.scan_process.readAllStandardError()).decode("utf-8", errors="replace")
-        message = " ".join(text.split())
-        if message:
-            for line in text.splitlines():
-                if line.startswith("분석 중:"):
-                    self.scan_done += 1; self.progress_current.setText(f"현재 처리 파일: {line.split(':', 1)[1].strip()}")
-                    percent = int((self.scan_done / self.scan_total) * 100) if self.scan_total else 0; self.progress_bar.setValue(min(percent, 99)); self.progress_count.setText(f"처리 파일: {self.scan_done} / {self.scan_total}")
-            self.statusBar().showMessage(message[-220:])
-
-    def scan_finished(self):
-        code = self.scan_process.exitCode() if self.scan_process else -1
-        self.scan_button.setText("스캔 시작"); self.progress_title.setText("스캔 완료" if code == 0 else "스캔 실패"); self.progress_bar.setValue(100 if code == 0 else self.progress_bar.value()); self.progress_count.setText(f"처리 파일: {self.scan_done} / {self.scan_total}"); self.progress_current.setText("현재 처리 파일: 완료"); self.statusBar().showMessage("스캔 완료" if code == 0 else f"스캔 종료 코드: {code}"); self.scan_process.deleteLater(); self.scan_process = None; self.refresh()
+    def check_recovery(self):
+        jobs = copy_jobs.pending(engine)
+        if jobs: self.statusBar().showMessage(f"미완료 복사 {len(jobs)}건이 있습니다. 복사 복구를 확인하세요.")
 
     def toggle_watch(self):
         if self.watch_process and self.watch_process.poll() is None:
-            self.watch_process.terminate(); self.watch_process = None; self.watch_button.setText("감시 시작"); self.watch_label.setText("●  감시 중지"); self.statusBar().showMessage("폴더 감시를 중지했습니다.")
+            self.watch_process.terminate()
+            try: self.watch_process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.watch_process.kill(); self.watch_process.wait()
+            self.watch_process = None
+            self.watch_button.setText("감시 시작"); self.watch_label.setText("●  감시 중지")
+            self.statusBar().showMessage("폴더 감시를 중지했습니다.")
         else:
-            self.watch_process = subprocess.Popen([sys.executable, str(ROOT/"main.py"), "watch", "--input", self.path_edits[0].text()], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.watch_button.setText("감시 중지"); self.watch_label.setText("●  감시 중"); self.statusBar().showMessage("폴더 감시를 시작했습니다.")
+            if self.scan_process and self.scan_process.state() != QProcess.NotRunning:
+                return QMessageBox.information(self, "알림", "대기열 작업을 일시정지한 후 감시를 시작하세요.")
+            if not self.folders_separate(): return
+            if not Path(self.path_edits[0].text()).is_dir():
+                return QMessageBox.warning(self, "알림", "감시 폴더를 확인하세요.")
+            self.save_settings()
+            log_dir = ROOT / "data"; log_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                with (log_dir / "watch.log").open("ab") as log:
+                    self.watch_process = subprocess.Popen(runtime.cli_command(["watch", "--input", self.path_edits[0].text()]), cwd=ROOT, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            except OSError as exc:
+                return QMessageBox.warning(self, "감시 시작 실패", str(exc))
+            self.watch_button.setText("감시 중지"); self.watch_label.setText("●  감시 시작 중")
+            QTimer.singleShot(500, self.check_watch)
+
+    def check_watch(self):
+        if self.watch_process and self.watch_process.poll() is None:
+            self.watch_label.setText("●  감시 중")
+        elif self.watch_process:
+            self.watch_process = None; self.watch_button.setText("감시 시작")
+            self.watch_label.setText("●  감시 중지")
+            self.statusBar().showMessage("감시 종료됨. data/watch.log를 확인하세요.")
+        if self.watch_process:
+            with self.db() as db:
+                state = tuple(db.execute("SELECT COUNT(*), MAX(id), SUM(CASE WHEN status='CONFIRMED' THEN 1 ELSE 0 END) FROM classifications").fetchone())
+            if state != self.last_db_state:
+                self.last_db_state = state
+                self.refresh()
+
+    def update_progress_time(self):
+        if not self.scan_process or self.scan_process.state() == QProcess.NotRunning: return
+        import time
+        elapsed = max(0, time.monotonic() - self.scan_title_time)
+        remaining = max(0, elapsed * (self.scan_total - self.scan_done) / self.scan_done) if self.scan_done else None
+        estimate = f"{remaining:.0f}초" if remaining is not None else "-"
+        self.progress_elapsed.setText(f"경과 시간: {elapsed:.0f}초   예상 남은 시간: {estimate}")
+
+    def folders_separate(self):
+        if not self.path_edits[0].text().strip() or not self.path_edits[2].text().strip():
+            QMessageBox.warning(self, "알림", "입력 폴더와 저장 폴더를 지정하세요."); return False
+        source = Path(self.path_edits[0].text()).resolve()
+        target = Path(self.path_edits[2].text()).resolve()
+        if source == target or source in target.parents or target in source.parents:
+            QMessageBox.warning(self, "알림", "입력 폴더와 저장 폴더는 서로 분리하세요."); return False
+        return True
 
     def run_cli(self, args):
-        result = subprocess.run([sys.executable, str(ROOT/"main.py"), *args], capture_output=True, text=True, encoding="utf-8")
-        self.statusBar().showMessage((result.stdout or result.stderr).strip()[-180:]); self.refresh()
+        if self.action_process: return
+        process = QProcess(self); self.action_process = process
+        process.setWorkingDirectory(str(ROOT))
+        command = runtime.cli_command(args)
+        process.setProgram(command[0])
+        process.setArguments(command[1:])
+        def finish(code, status):
+            message = (bytes(process.readAllStandardOutput()) + bytes(process.readAllStandardError())).decode("utf-8", errors="replace").strip()
+            self.statusBar().showMessage(message[-250:] or f"작업 종료: {code}")
+            self.action_process = None; process.deleteLater(); self.refresh()
+            if code != 0:
+                QMessageBox.warning(self, "작업 실패", message[-1000:] or f"종료 코드 {code}")
+            elif args[0] in {"backup", "restore"}:
+                QMessageBox.information(self, "작업 완료", message[-1000:] or "완료했습니다.")
+        def failed(error):
+            if error == QProcess.FailedToStart:
+                self.statusBar().showMessage(process.errorString())
+                self.action_process = None; process.deleteLater()
+        process.finished.connect(finish); process.errorOccurred.connect(failed)
+        self.statusBar().showMessage("파일 작업 중..."); process.start()
 
     def approve(self):
+        if not self.folders_separate(): return
         record_ids = self.selected_ids()
         if not record_ids: return QMessageBox.information(self,"알림","승인할 파일을 선택하세요.")
         self.run_cli(["approve", *[str(value) for value in record_ids], "--target", self.path_edits[2].text()])
@@ -356,14 +489,16 @@ class SorterWindow(QMainWindow):
         if record_id is not None: self.run_cli(["undo", str(record_id)])
 
     def delete_records(self):
-        dialog = QDialog(self); dialog.setWindowTitle("전체 기록 삭제 확인"); dialog.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog); dialog.setFixedSize(390, 150); dialog.setAttribute(Qt.WA_StyledBackground, True); dialog.setStyleSheet("QDialog { background:#c0c0c0; border:2px solid; border-color:#ffffff #404040 #404040 #ffffff; }")
+        ids = self.selected_ids()
+        if not ids: return QMessageBox.information(self, "알림", "삭제할 기록을 선택하세요.")
+        dialog = QDialog(self); dialog.setWindowTitle("선택 기록 삭제 확인"); dialog.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog); dialog.setFixedSize(390, 150); dialog.setAttribute(Qt.WA_StyledBackground, True); dialog.setStyleSheet("QDialog { background:#c0c0c0; border:2px solid; border-color:#ffffff #404040 #404040 #ffffff; }")
         outer = QVBoxLayout(dialog); outer.setContentsMargins(0, 0, 0, 0); outer.setSpacing(0)
-        title = QLabel("  전체 기록 삭제 확인"); title.setFixedHeight(23); title.setStyleSheet("background:#000080;color:#ffffff;font-weight:bold;padding:2px"); outer.addWidget(title)
+        title = QLabel("  선택 기록 삭제 확인"); title.setFixedHeight(23); title.setStyleSheet("background:#000080;color:#ffffff;font-weight:bold;padding:2px"); outer.addWidget(title)
         title_line = QFrame(); title_line.setFrameShape(QFrame.HLine); title_line.setFrameShadow(QFrame.Sunken); outer.addWidget(title_line)
-        body = QVBoxLayout(); body.setContentsMargins(16, 10, 16, 8); body.addWidget(QLabel("분류 기록을 모두 삭제할까요?\n원본 파일은 삭제되지 않습니다."))
+        body = QVBoxLayout(); body.setContentsMargins(16, 10, 16, 8); body.addWidget(QLabel("선택한 분류 기록을 삭제할까요?\n원본 파일은 삭제되지 않습니다."))
         buttons = QHBoxLayout(); buttons.setContentsMargins(0, 0, 8, 0); buttons.addStretch(); yes = QPushButton("예"); no = QPushButton("아니오"); yes.setFixedSize(64, 28); no.setFixedSize(64, 28); buttons.addWidget(yes); buttons.addWidget(no); body.addLayout(buttons); outer.addLayout(body)
         yes.clicked.connect(dialog.accept); no.clicked.connect(dialog.reject); dialog.exec()
-        if dialog.result() == QDialog.Accepted: self.run_cli(["delete"])
+        if dialog.result() == QDialog.Accepted: self.run_cli(["delete", *map(str, ids)])
 
     def revise(self):
         record_id = self.selected_id()
@@ -373,7 +508,10 @@ class SorterWindow(QMainWindow):
 
 
 if __name__ == "__main__":
+    init_db()
     app = QApplication(sys.argv); window = SorterWindow(); window.show()
+    if "--smoke-test" in sys.argv:
+        QTimer.singleShot(1000, window.close)
     if "--scan-input" in sys.argv:
         index = sys.argv.index("--scan-input")
         if index + 1 < len(sys.argv):

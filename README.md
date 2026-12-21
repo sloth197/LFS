@@ -1,4 +1,7 @@
 # LFS
+
+업무용 설치와 운영 절차는 [업무 사용 안내](BUSINESS_RUNBOOK.md)를 참고하세요.
+분류 기준, 개인정보 보호, 복사 복구와 평가 방법은 [업무 분류 운영 기준](BUSINESS_CONTROLS.md)에 정리했습니다.
 **Local LLM File Sorter Program**
 
 
@@ -30,9 +33,11 @@
 - [x] 기본 GUI
 - [ ] 대량 파일 성능 최적화
 - [ ] 다양한 실제 파일 검증
-- [ ] 설치 프로그램 제작
-- [ ] `.exe` 패키징
+- [x] 설치 프로그램 제작
+- [x] `.exe` 패키징
 - [ ] 최종 안정화
+
+Windows 빌드와 검증 절차는 [배포 안내](installer/README.md)를 참고하세요. 설치 파일 실행은 조직의 애플리케이션 제어 정책과 서명 요건을 확인해야 합니다.
 
 ## 요구 사항
 
@@ -47,3 +52,6 @@
 ```powershell
 pip install -r requirements.txt
 python gui.py
+# 검증 결과
+
+검수 보고서는 별도 업무 문서 보관함에서 관리합니다. 배포 검증 절차는 [배포 안내](installer/README.md)를 참고하세요.

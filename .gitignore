@@ -1,11 +1,14 @@
 # Python generated files
 __pycache__/
+.venv/
 *.py[cod]
 *.pyd
 
 # Local runtime data and extracted document text
 data/*.db
 data/text_cache/
+data/tessdata/
+data/benchmarks/
 data/gui_settings.json
 
 # Local logs and test outputs
@@ -33,3 +36,6 @@ labels.json
 # Local folders created by the sorter
 staging/
 정리된파일/
+build/
+dist/
+release/

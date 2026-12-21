@@ -1,0 +1,40 @@
+{
+  "ollama_endpoint": "http://127.0.0.1:11434",
+  "ollama_model": "qwen3:4b",
+  "allowed_local_models": [
+    "qwen3:4b"
+  ],
+  "fallback_model": "",
+  "fallback_threshold": 0.85,
+  "review_threshold": 0.9,
+  "review_categories": [
+    "계약서",
+    "취업"
+  ],
+  "chunk_chars": 4500,
+  "max_chunks": 6,
+  "request_timeout_seconds": 300,
+  "ocr_enabled": true,
+  "ocr_max_pages": 20,
+  "ocr_languages": "kor+eng",
+  "cache_text": false,
+  "skip_duplicates": true,
+  "skip_completed": true,
+  "input_extensions": [
+    ".txt",
+    ".md",
+    ".markdown",
+    ".pdf",
+    ".docx",
+    ".xlsx"
+  ],
+  "categories": [
+    "영수증",
+    "계약서",
+    "취업",
+    "학습",
+    "업무자료",
+    "기타 문서"
+  ],
+  "cache_dir": "data/text_cache"
+}
