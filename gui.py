@@ -14,12 +14,12 @@ from pathlib import Path
 
 from gui_batch import BatchControls
 from PySide6.QtCore import Qt, QTimer, QProcess
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QCursor
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QInputDialog,
     QPushButton, QSplitter, QStatusBar, QTableWidget, QTableWidgetItem, QDialog,
-    QTextEdit, QVBoxLayout, QWidget, QComboBox, QProgressBar, QSpinBox, QCheckBox, QSizePolicy
+    QTextEdit, QTabWidget, QVBoxLayout, QWidget, QComboBox, QProgressBar, QSpinBox, QCheckBox, QSizePolicy, QSizeGrip
 )
 
 ROOT = runtime.STATE
@@ -62,6 +62,26 @@ class ClassicTitleBar(QWidget):
 
 
 class SorterWindow(BatchControls, QMainWindow):
+    def nativeEvent(self, event_type, message):
+        if sys.platform == "win32" and not self.isMaximized() and not self.isFullScreen():
+            import ctypes
+            from ctypes import wintypes
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0084:  # WM_NCHITTEST
+                point = self.mapFromGlobal(QCursor.pos())
+                x, y, w, h, edge = point.x(), point.y(), self.width(), self.height(), 7
+                left, right = 0 <= x < edge, w - edge <= x < w
+                top, bottom = 0 <= y < edge, h - edge <= y < h
+                if left and top: return True, 13
+                if right and top: return True, 14
+                if left and bottom: return True, 16
+                if right and bottom: return True, 17
+                if left: return True, 10
+                if right: return True, 11
+                if top: return True, 12
+                if bottom: return True, 15
+        return super().nativeEvent(event_type, message)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("LFS - LLM File Sorter")
@@ -100,7 +120,14 @@ class SorterWindow(BatchControls, QMainWindow):
             QListWidget { background: #c0c0c0; color: #000000; border: 2px solid; border-color: #808080 #ffffff #ffffff #808080; }
             QListWidget::item { padding: 8px 6px; }
             QListWidget::item:selected { background: #000080; color: white; }
-            QStatusBar { background: #c0c0c0; border-top: 1px solid #808080; }
+            QStatusBar { background: #c0c0c0; border: none; }
+            QStatusBar::item { border: none; }
+            QTabWidget::pane { background: #c0c0c0; border: 1px solid #808080; }
+            QTabBar { background: #c0c0c0; }
+            QTabBar::tab { background: #c0c0c0; color: #153d70; border: 1px solid #808080; padding: 6px 10px; }
+            QTabBar::tab:selected { background: #e0e0e0; color: #000080; border-bottom: 2px solid #000080; }
+            QTabBar::tab:hover { background: #d0d0d0; }
+            QStatusBar QSizeGrip { background: transparent; border: none; image: none; }
             QDialog { background: #c0c0c0; color: #000000; }
             QDialog QLabel { color: #000000; }
             QWidget#windowRoot { background: #c0c0c0; border: 2px solid; border-color: #ffffff #404040 #404040 #ffffff; }
@@ -166,13 +193,20 @@ class SorterWindow(BatchControls, QMainWindow):
 
         filter_row = QHBoxLayout(); filter_row.addWidget(QLabel("표시:")); self.filter_combo = QComboBox(); self.filter_combo.addItems(["전체", "분류 완료", "검토 필요", "승인 완료"]); self.filter_combo.currentIndexChanged.connect(self.refresh); filter_row.addWidget(self.filter_combo); filter_row.addStretch(); self.delete_button = QPushButton("기록 삭제"); self.delete_button.setToolTip("원본 파일은 유지하고 선택한 분류 기록만 삭제합니다."); self.delete_button.clicked.connect(self.delete_records); filter_row.addWidget(self.delete_button); main.addLayout(filter_row)
         splitter = QSplitter(Qt.Horizontal)
-        left = QWidget(); left_layout = QVBoxLayout(left); left_layout.addWidget(QLabel("파일 목록 (Ctrl/Shift로 여러 개 선택 가능)")); self.table = QTableWidget(0,6); self.table.setHorizontalHeaderLabels(["ID","파일명","AI 분류","신뢰도","상태","근거"]); self.table.setEditTriggers(QTableWidget.NoEditTriggers); self.table.setSelectionBehavior(QTableWidget.SelectRows); self.table.setSelectionMode(QTableWidget.ExtendedSelection); self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.itemSelectionChanged.connect(self.show_selected); self.table.horizontalHeader().setStretchLastSection(False); self.table.setStyleSheet("QTableWidget { background:white; color:#000000; border:2px solid; border-color:#808080 #ffffff #ffffff #808080; gridline-color:#c0c0c0; selection-background-color:#000080; selection-color:#ffffff; } QTableWidget::item:selected { background:#000080; color:#ffffff; }"); left_layout.addWidget(self.table); splitter.addWidget(left)
-        right = QWidget(); right_layout = QVBoxLayout(right); right_layout.addWidget(QLabel("선택 파일 미리보기")); self.preview = QTextEdit(); self.preview.setReadOnly(True); self.preview.setPlaceholderText("왼쪽 목록에서 파일을 선택하면 내용과 분류 근거가 표시됩니다."); right_layout.addWidget(self.preview); splitter.addWidget(right); splitter.setSizes([850,420]); main.addWidget(splitter,1)
+        left = QWidget(); left_layout = QVBoxLayout(left); left_layout.addWidget(QLabel("파일 목록 (Ctrl/Shift로 여러 개 선택 가능)")); self.table = QTableWidget(0,5); self.table.setHorizontalHeaderLabels(["ID","파일명","AI 분류","신뢰도","상태"]); self.table.setEditTriggers(QTableWidget.NoEditTriggers); self.table.setSelectionBehavior(QTableWidget.SelectRows); self.table.setSelectionMode(QTableWidget.ExtendedSelection); self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.itemSelectionChanged.connect(self.show_selected); self.table.horizontalHeader().setStretchLastSection(False); self.table.setStyleSheet("QTableWidget { background:white; color:#000000; border:2px solid; border-color:#808080 #ffffff #ffffff #808080; gridline-color:#c0c0c0; selection-background-color:#000080; selection-color:#ffffff; } QTableWidget::item:selected { background:#000080; color:#ffffff; }"); left_layout.addWidget(self.table); splitter.addWidget(left)
+        right = QWidget(); right_layout = QVBoxLayout(right)
+        right_layout.addWidget(QLabel("선택 파일"))
+        self.detail_tabs = QTabWidget()
+        self.preview = QTextEdit(); self.preview.setReadOnly(True)
+        self.preview.setPlaceholderText("파일을 선택하면 내용이 표시됩니다.")
+        self.reason_preview = QTextEdit(); self.reason_preview.setReadOnly(True)
+        self.reason_preview.setPlaceholderText("파일을 선택하면 분류 근거가 표시됩니다.")
+        self.detail_tabs.addTab(self.preview, "파일 미리보기")
+        self.detail_tabs.addTab(self.reason_preview, "분류 근거")
+        right_layout.addWidget(self.detail_tabs)
+        splitter.addWidget(right); splitter.setSizes([850,420]); main.addWidget(splitter,1)
 
         actions = QHBoxLayout(); self.refresh_button = QPushButton("새로고침"); self.refresh_button.setToolTip("분류 결과를 다시 읽습니다."); self.refresh_button.clicked.connect(self.refresh); self.scan_button = QPushButton("스캔 시작"); self.scan_button.setObjectName("primary"); self.scan_button.setToolTip("감시 폴더의 새 파일을 즉시 분석합니다."); self.scan_button.clicked.connect(self.scan); self.watch_button = QPushButton("감시 시작"); self.watch_button.setToolTip("다운로드 폴더 감시를 켜거나 끕니다."); self.watch_button.clicked.connect(self.toggle_watch); revise = QPushButton("분류 수정"); revise.setToolTip("선택한 파일의 카테고리를 바꿉니다."); revise.clicked.connect(self.revise); approve = QPushButton("선택 승인"); approve.setObjectName("primary"); approve.setToolTip("선택 파일을 지정 저장 폴더로 복사합니다."); approve.clicked.connect(self.approve); undo = QPushButton("되돌리기"); undo.setToolTip("마지막 승인 복사를 되돌립니다."); undo.clicked.connect(self.undo); actions.addWidget(self.scan_button); actions.addWidget(self.watch_button); actions.addStretch(); actions.addWidget(revise); actions.addWidget(approve); actions.addWidget(undo)
-        recovery = QPushButton("복사 복구")
-        recovery.clicked.connect(self.recover_copies); actions.addWidget(recovery)
-        operations = QPushButton("운영 도구"); operations.clicked.connect(self.operations_dialog); actions.addWidget(operations)
         filter_row.insertWidget(filter_row.count(), self.refresh_button)
         for button in (self.delete_button, self.refresh_button, self.scan_button, self.watch_button, revise, approve, undo):
             button.setStyleSheet("QPushButton { padding: 6px 12px; border: 2px solid; border-radius: 0px; border-color: #ffffff #404040 #404040 #ffffff; background: #c0c0c0; color: #000000; font-weight: normal; } QPushButton:pressed { border-color: #404040 #ffffff #ffffff #404040; background: #c0c0c0; font-weight: normal; }")
@@ -181,6 +215,7 @@ class SorterWindow(BatchControls, QMainWindow):
         body_layout.addWidget(content,1)
         self.settings_panel = self.build_settings_panel(); self.settings_panel.hide(); body_layout.addWidget(self.settings_panel,1)
         outer.addWidget(body,1); self.setCentralWidget(root); self.setStatusBar(QStatusBar()); self.statusBar().showMessage("준비됨")
+        self.statusBar().addPermanentWidget(QSizeGrip(self))
 
     def build_settings_panel(self):
         panel = QWidget(); layout = QVBoxLayout(panel); layout.setContentsMargins(12, 0, 0, 0)
@@ -196,6 +231,12 @@ class SorterWindow(BatchControls, QMainWindow):
         self.cache_check = QCheckBox("본문 텍스트를 디스크에 캐시 (민감 정보 포함)"); self.cache_check.setChecked(self.config.get("cache_text", False)); ai.addWidget(self.cache_check, 5, 0, 1, 2)
         scan = QVBoxLayout(); scan.addWidget(QLabel("스캔 동작")); self.skip_duplicate=QCheckBox("이번 스캔의 동일 내용 파일 건너뛰기"); self.skip_duplicate.setChecked(self.config.get("skip_duplicates", True)); self.skip_done=QCheckBox("이전 분류 완료 파일 건너뛰기"); self.skip_done.setChecked(self.config.get("skip_completed", True)); self.background=QCheckBox("백그라운드로 실행"); self.background.setChecked(True); self.background.setEnabled(False)
         for box in (self.skip_duplicate,self.skip_done,self.background): scan.addWidget(box)
+        tools = QHBoxLayout()
+        tools.addWidget(QLabel("운영 관리"))
+        recovery = QPushButton("복사 복구"); recovery.clicked.connect(self.recover_copies); tools.addWidget(recovery)
+        operations = QPushButton("운영 도구"); operations.clicked.connect(self.operations_dialog); tools.addWidget(operations)
+        tools.addStretch()
+        layout.addWidget(self.card(tools))
         layout.addWidget(self.card(scan)); layout.addStretch(); buttons=QHBoxLayout(); save=QPushButton("저장"); save.setObjectName("primary"); save.clicked.connect(self.save_settings_page); reset=QPushButton("기본값 복원"); reset.clicked.connect(self.reset_settings_page); cancel=QPushButton("취소"); cancel.clicked.connect(lambda: self.change_page(0)); buttons.addStretch(); buttons.addWidget(save); buttons.addWidget(reset); buttons.addWidget(cancel); layout.addLayout(buttons); return panel
 
     def change_page(self, row):
@@ -325,8 +366,7 @@ class SorterWindow(BatchControls, QMainWindow):
 
     def set_result_row(self, row_index, row):
         values = [row["id"], Path(row["source_path"]).name, row["category"] or "-",
-                  f"{(row['confidence'] or 0):.0%}", row["status"],
-                  row["reason"] or row["error"] or "-"]
+                  f"{(row['confidence'] or 0):.0%}", row["status"]]
         for column, value in enumerate(values):
             self.table.setItem(row_index, column, QTableWidgetItem(str(value)))
 
@@ -342,7 +382,8 @@ class SorterWindow(BatchControls, QMainWindow):
         if row < 0: return
         values = [self.table.item(row,c).text() for c in range(self.table.columnCount())]
         record_id = int(values[0]); source = None
-        with self.db() as db: record = db.execute("SELECT source_path,file_hash,analysis_json FROM classifications WHERE id=?", (record_id,)).fetchone(); source = record["source_path"] if record else None
+        with self.db() as db: record = db.execute("SELECT source_path,file_hash,analysis_json,reason,error FROM classifications WHERE id=?", (record_id,)).fetchone(); source = record["source_path"] if record else None
+        reason = (record["reason"] or record["error"] or "-") if record else "-"
         analysis = json.loads(record["analysis_json"] or "{}") if record else {}
         extraction = analysis.get("extraction", {})
         details = f"분석 구간: {analysis.get('segments', '-')} / PDF 페이지: {extraction.get('pages', '-')}\n"
@@ -382,7 +423,8 @@ class SorterWindow(BatchControls, QMainWindow):
                 if len(content) >= 800:
                     content = content[:800].rstrip() + "\n... (미리보기는 앞부분만 표시됩니다.)"
             except Exception as exc: content = f"미리보기 불가: {exc}"
-        self.preview.setPlainText(f"파일: {values[1]}\n경로: {source or '-'}\n분류: {values[2]}\n신뢰도: {values[3]}\n상태: {values[4]}\n{details}\n분류 근거:\n{values[5]}\n\n--- 파일 내용 미리보기 ---\n{content or '(추출 가능한 내용이 없습니다.)'}")
+        self.preview.setPlainText(content or "(추출 가능한 내용이 없습니다.)")
+        self.reason_preview.setPlainText(f"파일: {values[1]}\n경로: {source or '-'}\n분류: {values[2]}\n신뢰도: {values[3]}\n상태: {values[4]}\n{details}\n분류 근거\n{reason}")
 
     def recover_copies(self):
         jobs = copy_jobs.pending(engine)
