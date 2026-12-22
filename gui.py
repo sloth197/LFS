@@ -5,6 +5,7 @@ import sys
 import os
 import shutil
 import urllib.request
+from datetime import datetime, timezone
 from contextlib import closing
 from main import init_db, atomic_write
 import main as engine
@@ -13,6 +14,7 @@ import runtime
 from pathlib import Path
 
 from gui_batch import BatchControls
+from gui_results import ResultsPage
 from PySide6.QtCore import Qt, QTimer, QProcess
 from PySide6.QtGui import QColor, QCursor
 from PySide6.QtWidgets import (
@@ -61,7 +63,7 @@ class ClassicTitleBar(QWidget):
         self.drag_pos = None
 
 
-class SorterWindow(BatchControls, QMainWindow):
+class SorterWindow(ResultsPage, BatchControls, QMainWindow):
     def nativeEvent(self, event_type, message):
         if sys.platform == "win32" and not self.isMaximized() and not self.isFullScreen():
             import ctypes
@@ -127,6 +129,14 @@ class SorterWindow(BatchControls, QMainWindow):
             QTabBar::tab { background: #c0c0c0; color: #153d70; border: 1px solid #808080; padding: 6px 10px; }
             QTabBar::tab:selected { background: #e0e0e0; color: #000080; border-bottom: 2px solid #000080; }
             QTabBar::tab:hover { background: #d0d0d0; }
+            QSplitter::handle { background: #c0c0c0; border: none; }
+            QSplitter::handle:hover { background: #a8b8cc; }
+            QSpinBox { background: #ffffff; color: #000000; border: 2px solid; border-color: #808080 #ffffff #ffffff #808080; padding: 4px; }
+            QSpinBox::up-button, QSpinBox::down-button { background: #c0c0c0; border: 1px solid #808080; width: 18px; }
+            QCheckBox { color: #000000; background: transparent; spacing: 6px; }
+            QCheckBox::indicator { width: 14px; height: 14px; background: #ffffff; border: 1px solid #808080; }
+            QCheckBox::indicator:checked { background: #000080; border: 2px solid #ffffff; }
+            QCheckBox::indicator:disabled { background: #d0d0d0; border: 1px solid #999999; }
             QStatusBar QSizeGrip { background: transparent; border: none; image: none; }
             QDialog { background: #c0c0c0; color: #000000; }
             QDialog QLabel { color: #000000; }
@@ -155,13 +165,18 @@ class SorterWindow(BatchControls, QMainWindow):
         title = QLabel("📁  LFS"); title.setStyleSheet("font-size:18px;font-weight:bold;color:#153d70;padding:12px")
         title.setToolTip("LFS - LLM File Sorter")
         nav_layout.addWidget(title)
-        self.nav = QListWidget(); self.nav.addItems(["⌂  대시보드", "▤  분류 결과 (준비중)", "⚙  설정"]); self.nav.setCurrentRow(0); self.nav.currentRowChanged.connect(self.change_page)
+        self.nav = QListWidget(); self.nav.addItems(["⌂  대시보드", "▤  분류 결과", "⚙  설정"]); self.nav.setCurrentRow(0); self.nav.currentRowChanged.connect(self.change_page)
         nav_layout.addWidget(self.nav); nav_layout.addStretch(); body_layout.addWidget(nav)
 
         content = QWidget(); main = QVBoxLayout(content); main.setContentsMargins(12, 0, 0, 0)
         header = QHBoxLayout(); h = QLabel("LFS"); h.setStyleSheet("font-size:25px;font-weight:bold;color:#153d70")
         self.watch_label = QLabel("●  감시 중지"); self.watch_label.setStyleSheet("color:#006000;background:#c0c0c0;border:2px solid;border-color:#808080 #ffffff #ffffff #808080;padding:4px 10px;font-weight:bold")
         header.addWidget(h); header.addWidget(self.watch_label); header.addStretch(); main.addLayout(header)
+        refresh_icon = QPushButton("↻")
+        refresh_icon.setToolTip("현재 작업과 서비스 상태 새로고침")
+        refresh_icon.setFixedSize(34, 30)
+        refresh_icon.clicked.connect(self.refresh_dashboard)
+        header.addWidget(refresh_icon)
 
         paths = QGridLayout()
         self.path_edits = []
@@ -186,33 +201,29 @@ class SorterWindow(BatchControls, QMainWindow):
         main.addWidget(self.card(progress_layout))
 
         stats = QHBoxLayout(); self.stat_labels = {}
-        for key, text, color in [("CLASSIFIED","분류 완료","blue"),("REVIEW_REQUIRED","검토 필요","orange"),("CONFIRMED","승인 완료","green"),("TOTAL","전체 처리","purple")]:
-            box = QVBoxLayout(); label = QLabel(text); value = QLabel("0"); value.setStyleSheet(f"font-size:24px;font-weight:bold;color:{color}"); box.addWidget(label); box.addWidget(value); self.stat_labels[key] = value
-            stat_card = self.card(box); stat_card.setStyleSheet("background:#c0c0c0; border:0px;"); stats.addWidget(stat_card)
+        for key, text, color in [("DONE","처리 완료","blue"),("REVIEW","검토 필요","#b36b00"),("REMAINING","남은 파일","purple")]:
+            box = QVBoxLayout(); box.addWidget(QLabel(text))
+            value = QLabel("0"); value.setStyleSheet(f"font-size:24px;font-weight:bold;color:{color}")
+            box.addWidget(value); self.stat_labels[key] = value
+            stats.addWidget(self.card(box))
         main.addLayout(stats)
-
-        filter_row = QHBoxLayout(); filter_row.addWidget(QLabel("표시:")); self.filter_combo = QComboBox(); self.filter_combo.addItems(["전체", "분류 완료", "검토 필요", "승인 완료"]); self.filter_combo.currentIndexChanged.connect(self.refresh); filter_row.addWidget(self.filter_combo); filter_row.addStretch(); self.delete_button = QPushButton("기록 삭제"); self.delete_button.setToolTip("원본 파일은 유지하고 선택한 분류 기록만 삭제합니다."); self.delete_button.clicked.connect(self.delete_records); filter_row.addWidget(self.delete_button); main.addLayout(filter_row)
-        splitter = QSplitter(Qt.Horizontal)
-        left = QWidget(); left_layout = QVBoxLayout(left); left_layout.addWidget(QLabel("파일 목록 (Ctrl/Shift로 여러 개 선택 가능)")); self.table = QTableWidget(0,5); self.table.setHorizontalHeaderLabels(["ID","파일명","AI 분류","신뢰도","상태"]); self.table.setEditTriggers(QTableWidget.NoEditTriggers); self.table.setSelectionBehavior(QTableWidget.SelectRows); self.table.setSelectionMode(QTableWidget.ExtendedSelection); self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn); self.table.itemSelectionChanged.connect(self.show_selected); self.table.horizontalHeader().setStretchLastSection(False); self.table.setStyleSheet("QTableWidget { background:white; color:#000000; border:2px solid; border-color:#808080 #ffffff #ffffff #808080; gridline-color:#c0c0c0; selection-background-color:#000080; selection-color:#ffffff; } QTableWidget::item:selected { background:#000080; color:#ffffff; }"); left_layout.addWidget(self.table); splitter.addWidget(left)
-        right = QWidget(); right_layout = QVBoxLayout(right)
-        right_layout.addWidget(QLabel("선택 파일"))
-        self.detail_tabs = QTabWidget()
-        self.preview = QTextEdit(); self.preview.setReadOnly(True)
-        self.preview.setPlaceholderText("파일을 선택하면 내용이 표시됩니다.")
-        self.reason_preview = QTextEdit(); self.reason_preview.setReadOnly(True)
-        self.reason_preview.setPlaceholderText("파일을 선택하면 분류 근거가 표시됩니다.")
-        self.detail_tabs.addTab(self.preview, "파일 미리보기")
-        self.detail_tabs.addTab(self.reason_preview, "분류 근거")
-        right_layout.addWidget(self.detail_tabs)
-        splitter.addWidget(right); splitter.setSizes([850,420]); main.addWidget(splitter,1)
-
+        main.addWidget(QLabel("현재 작업 파일"))
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["ID", "파일명", "AI 분류", "상태", "처리시간"])
+        self.table.setColumnHidden(0, True)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.ExtendedSelection)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setColumnWidth(1, 300); self.table.setColumnWidth(2, 120); self.table.setColumnWidth(3, 110)
+        main.addWidget(self.table, 1)
         actions = QHBoxLayout(); self.refresh_button = QPushButton("새로고침"); self.refresh_button.setToolTip("분류 결과를 다시 읽습니다."); self.refresh_button.clicked.connect(self.refresh); self.scan_button = QPushButton("스캔 시작"); self.scan_button.setObjectName("primary"); self.scan_button.setToolTip("감시 폴더의 새 파일을 즉시 분석합니다."); self.scan_button.clicked.connect(self.scan); self.watch_button = QPushButton("감시 시작"); self.watch_button.setToolTip("다운로드 폴더 감시를 켜거나 끕니다."); self.watch_button.clicked.connect(self.toggle_watch); revise = QPushButton("분류 수정"); revise.setToolTip("선택한 파일의 카테고리를 바꿉니다."); revise.clicked.connect(self.revise); approve = QPushButton("선택 승인"); approve.setObjectName("primary"); approve.setToolTip("선택 파일을 지정 저장 폴더로 복사합니다."); approve.clicked.connect(self.approve); undo = QPushButton("되돌리기"); undo.setToolTip("마지막 승인 복사를 되돌립니다."); undo.clicked.connect(self.undo); actions.addWidget(self.scan_button); actions.addWidget(self.watch_button); actions.addStretch(); actions.addWidget(revise); actions.addWidget(approve); actions.addWidget(undo)
-        filter_row.insertWidget(filter_row.count(), self.refresh_button)
-        for button in (self.delete_button, self.refresh_button, self.scan_button, self.watch_button, revise, approve, undo):
+        for button in (self.refresh_button, self.scan_button, self.watch_button, revise, approve, undo):
             button.setStyleSheet("QPushButton { padding: 6px 12px; border: 2px solid; border-radius: 0px; border-color: #ffffff #404040 #404040 #ffffff; background: #c0c0c0; color: #000000; font-weight: normal; } QPushButton:pressed { border-color: #404040 #ffffff #ffffff #404040; background: #c0c0c0; font-weight: normal; }")
         main.addLayout(actions)
         self.dashboard_content = content
         body_layout.addWidget(content,1)
+        self.results_panel = self.build_results_page(); self.results_panel.hide(); body_layout.addWidget(self.results_panel,1)
         self.settings_panel = self.build_settings_panel(); self.settings_panel.hide(); body_layout.addWidget(self.settings_panel,1)
         outer.addWidget(body,1); self.setCentralWidget(root); self.setStatusBar(QStatusBar()); self.statusBar().showMessage("준비됨")
         self.statusBar().addPermanentWidget(QSizeGrip(self))
@@ -250,7 +261,9 @@ class SorterWindow(BatchControls, QMainWindow):
             self.ocr_pages.setValue(self.config.get("ocr_max_pages", 20))
             self.skip_duplicate.setChecked(self.config.get("skip_duplicates", True))
             self.skip_done.setChecked(self.config.get("skip_completed", True))
-        self.dashboard_content.setVisible(not is_settings); self.settings_panel.setVisible(is_settings)
+        self.dashboard_content.setVisible(row == 0); self.settings_panel.setVisible(is_settings)
+        self.results_panel.setVisible(row == 1)
+        if row == 1: self.refresh_results()
 
     def save_settings_page(self):
         self.config["review_threshold"] = self.threshold_spin.value() / 100
@@ -349,20 +362,49 @@ class SorterWindow(BatchControls, QMainWindow):
         DB_PATH.parent.mkdir(parents=True, exist_ok=True); db = sqlite3.connect(DB_PATH); db.row_factory = sqlite3.Row; return closing(db)
 
     def refresh(self):
-        with self.db() as db: rows = db.execute("""SELECT id,source_path,category,confidence,status,reason,error
-            FROM classifications WHERE id IN (SELECT MAX(id) FROM classifications GROUP BY source_path)
-            ORDER BY id DESC""").fetchall()
-        counts = {"CLASSIFIED":0,"REVIEW_REQUIRED":0,"CONFIRMED":0}
-        wanted = {"전체": None, "분류 완료": "CLASSIFIED", "검토 필요": "REVIEW_REQUIRED", "승인 완료": "CONFIRMED"}[self.filter_combo.currentText()] if hasattr(self, "filter_combo") else None
-        rows = [row for row in rows if wanted is None or row["status"] == wanted]
-        self.table.setUpdatesEnabled(False); self.table.blockSignals(True); sorting = self.table.isSortingEnabled(); self.table.setSortingEnabled(False); self.table.setRowCount(len(rows))
-        for r, row in enumerate(rows):
-            self.set_result_row(r, row)
-            counts[row["status"]] = counts.get(row["status"],0)+1
-        self.table.setSortingEnabled(sorting); self.table.blockSignals(False); self.table.setUpdatesEnabled(True)
-        for key, value in counts.items():
-            if key in self.stat_labels: self.stat_labels[key].setText(str(value))
-        self.stat_labels["TOTAL"].setText(str(len(rows)))
+        job = getattr(self, "queue_id", None)
+        with self.db() as db:
+            watching = self.watch_process and self.watch_process.poll() is None
+            if not job and not watching:
+                active = db.execute("SELECT id FROM batch_jobs WHERE state IN ('RUNNING','PAUSING','PAUSED') ORDER BY updated_at DESC LIMIT 1").fetchone()
+                if active: job = active["id"]
+            if watching and getattr(self, "watch_started_at", None):
+                rows = db.execute("""SELECT source_path path, CASE WHEN status='FAILED' THEN 'FAILED' ELSE 'DONE' END state,
+                    json_extract(analysis_json,'$.timing.total_seconds') seconds, id record_id,category,
+                    status classification_status FROM classifications WHERE processed_at>=? ORDER BY id DESC""",
+                    (self.watch_started_at,)).fetchall()
+            else: rows = db.execute("""SELECT i.path,i.state,i.seconds,
+                (SELECT c.id FROM classifications c WHERE c.source_path=i.path AND c.file_hash=i.file_hash ORDER BY c.id DESC LIMIT 1) record_id,
+                (SELECT c.category FROM classifications c WHERE c.source_path=i.path AND c.file_hash=i.file_hash ORDER BY c.id DESC LIMIT 1) category,
+                (SELECT c.status FROM classifications c WHERE c.source_path=i.path AND c.file_hash=i.file_hash ORDER BY c.id DESC LIMIT 1) classification_status
+                FROM batch_items i WHERE i.job_id=? ORDER BY CASE i.state WHEN 'RUNNING' THEN 0 WHEN 'PENDING' THEN 2 ELSE 1 END,i.path""", (job,)).fetchall() if job else []
+        selected = {self.table.item(r, 0).text() for r in {i.row() for i in self.table.selectedItems()} if self.table.item(r, 0)}
+        self.table.blockSignals(True); self.table.setUpdatesEnabled(False)
+        self.table.setRowCount(len(rows))
+        done = review = 0
+        names = {"RUNNING":"분석 중", "PENDING":"대기", "FAILED":"실패", "DONE":"처리 완료"}
+        for i, row in enumerate(rows):
+            state = row["state"]
+            if state in {"DONE","FAILED"}: done += 1
+            if state == "FAILED" or (state == "DONE" and row["classification_status"] == "REVIEW_REQUIRED"):
+                review += 1
+            label = "검토 필요" if state == "DONE" and row["classification_status"] == "REVIEW_REQUIRED" else names.get(state,state)
+            seconds = row["seconds"]
+            elapsed = f"{int(seconds)//60:02d}:{int(seconds)%60:02d}" if seconds is not None else "-"
+            values = [str(row["record_id"] or ""), Path(row["path"]).name, row["category"] or "-", label, elapsed]
+            for col, value in enumerate(values): self.table.setItem(i,col,QTableWidgetItem(value))
+            if values[0] and values[0] in selected: self.table.selectRow(i)
+        self.table.setUpdatesEnabled(True); self.table.blockSignals(False)
+        self.stat_labels["DONE"].setText(str(done))
+        self.stat_labels["REVIEW"].setText(str(review))
+        self.stat_labels["REMAINING"].setText(str(len(rows)-done))
+        if hasattr(self, "results_panel") and self.nav.currentRow() == 1: self.refresh_results()
+
+    def refresh_dashboard(self):
+        self.refresh()
+        self.update_services()
+        self.check_watch()
+        self.statusBar().showMessage("현재 작업 정보를 새로고침했습니다.", 3000)
 
     def set_result_row(self, row_index, row):
         values = [row["id"], Path(row["source_path"]).name, row["category"] or "-",
@@ -371,11 +413,15 @@ class SorterWindow(BatchControls, QMainWindow):
             self.table.setItem(row_index, column, QTableWidgetItem(str(value)))
 
     def selected_id(self):
-        items = self.table.selectedItems()
-        return int(items[0].text()) if items else None
+        ids = self.selected_ids()
+        return ids[0] if ids else None
 
     def selected_ids(self):
-        return [int(self.table.item(row, 0).text()) for row in sorted({item.row() for item in self.table.selectedItems()})]
+        ids = []
+        for row in sorted({item.row() for item in self.table.selectedItems()}):
+            item = self.table.item(row, 0)
+            if item and item.text().isdigit(): ids.append(int(item.text()))
+        return ids
 
     def show_selected(self):
         row = self.table.currentRow()
@@ -459,12 +505,15 @@ class SorterWindow(BatchControls, QMainWindow):
                 return QMessageBox.warning(self, "알림", "감시 폴더를 확인하세요.")
             self.save_settings()
             log_dir = ROOT / "data"; log_dir.mkdir(parents=True, exist_ok=True)
+            self.queue_id = None
+            self.watch_started_at = datetime.now(timezone.utc).isoformat()
             try:
                 with (log_dir / "watch.log").open("ab") as log:
                     self.watch_process = subprocess.Popen(runtime.cli_command(["watch", "--input", self.path_edits[0].text()]), cwd=ROOT, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             except OSError as exc:
                 return QMessageBox.warning(self, "감시 시작 실패", str(exc))
             self.watch_button.setText("감시 중지"); self.watch_label.setText("●  감시 시작 중")
+            self.refresh()
             QTimer.singleShot(500, self.check_watch)
 
     def check_watch(self):

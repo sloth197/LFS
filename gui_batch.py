@@ -67,6 +67,7 @@ class BatchControls:
             line = line.strip()
             if line.startswith("QUEUE_ID "):
                 self.queue_id = line.split()[1]
+                self.refresh()
             elif line.startswith("QUEUE_PROGRESS "):
                 _, done, total = line.split()
                 self.scan_button.setEnabled(True)
@@ -74,6 +75,7 @@ class BatchControls:
                 self.progress_title.setText("분류 진행 중")
                 self.progress_count.setText(f"처리 파일: {done} / {total}")
                 self.progress_bar.setValue(int(100*self.scan_done/self.scan_total) if self.scan_total else 0)
+                self.refresh()
             elif line.startswith("분석 중:"):
                 self.progress_current.setText("현재 처리 파일: " + line.split(":", 1)[1].strip())
             elif line and not line.startswith("건너뜀("):

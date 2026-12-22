@@ -12,6 +12,20 @@ import gui_tools
 
 
 class GuiTests(unittest.TestCase):
+    def test_results_page_filters(self):
+        with main.connect() as db:
+            db.executemany("""INSERT INTO classifications
+                (source_path,file_hash,category,confidence,status,processed_at) VALUES (?,?,?,?,?,?)""",
+                [("a.txt","a","업무자료",.95,"CLASSIFIED","2026-01-01"),
+                 ("b.txt","b","계약서",.8,"REVIEW_REQUIRED","2026-01-02")])
+        self.window.nav.setCurrentRow(1)
+        self.assertEqual(self.window.result_table.rowCount(), 1)
+        self.window.result_tabs.setCurrentIndex(1)
+        self.window.result_search.setText("b.txt")
+        self.assertEqual(self.window.result_table.rowCount(), 1)
+        self.window.result_search.setText("missing")
+        self.assertEqual(self.window.result_table.rowCount(), 0)
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
