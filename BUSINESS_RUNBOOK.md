@@ -1,5 +1,54 @@
 # LFS 업무 사용 안내
 
+## 검토 및 검증
+
+- 분류 결과에서 완료, 검토, 실패·기타를 구분합니다. 검색 후 파일을 선택해 검토 사유를 확인하고 분류를 수정하거나 승인합니다.
+- 승인은 원본의 복사본을 생성합니다. 검토 사유가 남은 문서는 원문과 저장 위치를 확인한 후 승인하세요.
+- 계약서와 취업 문서는 정책상 검토 대상으로 지정됩니다. 신뢰도는 모델 자체 수치이며 확률로 해석하지 않습니다.
+- 본문 또는 인용 근거가 분류 기준을 뒷받침하지 않거나, 문서 제목이 혼합되거나, 추출이 불완전하면 검토가 필요합니다. 새 카테고리는 자동 근거 검증 규칙이 없으므로 검토 대상으로 처리됩니다.
+- 같은 내용이라도 원본 경로가 다르면 별도로 기록합니다. 정책 버전 또는 설정이 바뀌면 기존 결과를 다시 평가합니다.
+- 감시 화면은 현재 세션의 대기·분석·완료·실패 상태를 표시합니다. 감시를 다시 시작하면 폴더를 다시 확인하고 같은 경로의 유효한 기존 결과는 재사용합니다.
+- Word의 이미지·추가 개체, Excel의 수식·숨김 시트는 검토 경고를 발생시킬 수 있습니다. 이미지 속 텍스트나 수식 결과를 자동 계산하지 않습니다.
+- 입력 파일은 최대 64 MiB, 추출 본문은 최대 200만 자입니다. Office 압축 해제 크기 및 Excel 셀 수에도 제한이 있습니다. 초과 파일은 실패로 기록됩니다.
+
+## 별도 평가
+
+다음 명령은 새 폴더에 합성 한국어 문서를 생성하고 별도 평가 DB를 사용합니다.
+
+```powershell
+.\.venv\Scripts\python.exe validation_samples.py --folder data\korean_check
+.\.venv\Scripts\python.exe run_evaluation.py --labels data\korean_check\labels.json
+```
+
+기존 폴더가 있으면 새 이름을 사용하세요. 평가 보고서의 정확도, 검토율, 잘못된 자동 완료 건수, 누락 및 실패를 함께 확인합니다. 합성 문서 결과만으로 실무 정확도를 보장할 수 없습니다. 별도로 승인받은 실제 문서의 정답표를 준비해 같은 방식으로 평가하세요.
+
+대량 시험은 별도 새 폴더로 실행합니다.
+
+```powershell
+.\.venv\Scripts\python.exe benchmark.py --folder data\load_check --count 300
+```
+
+보고서와 생성 문서에는 경로가 남습니다. 운영 문서를 평가할 때는 저장 위치의 접근 권한과 보존 기간을 관리하세요.
+
+## 장시간 감시 및 장애 시험
+
+`operational_validation.py`는 별도 폴더와 SQLite DB에서 합성 문서를 주기적으로 생성합니다. 감시 작업자를 중간에 한 번 재시작하고 결과를 `report.json`에 기록합니다. 기존 업무 파일은 변경하지 않습니다.
+
+```powershell
+.\.venv\Scripts\python.exe operational_validation.py run --folder data\soak_new --hours 24 --interval 300
+.\.venv\Scripts\python.exe operational_validation.py stop --folder data\soak_new
+```
+
+중지 명령은 실행 중인 시험 폴더에 중지 요청을 남깁니다. 완료 상태는 보고서의 `state`가 `COMPLETED`인지 확인하세요. 시험 중에는 PC와 Ollama가 실행 가능한 상태여야 합니다.
+
+복사 장애 주입 시험은 임시 폴더에서 수행합니다.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_fault_injection.py -v
+```
+
+디스크 부족, 네트워크 오류 및 DB 장애는 모의 오류로 검증합니다. Windows 파일 잠금은 실제 임시 파일을 잠가 검사합니다. 정전과 실제 네트워크 드라이브 단절은 별도 시험 환경이 필요합니다.
+
 ## 설치
 
 Windows에서 Python 3.11 이상, Ollama, Tesseract OCR을 준비합니다. Tesseract에는 `kor`, `eng` 언어 데이터가 필요합니다. 기본 설치 경로는 `C:\Program Files\Tesseract-OCR\tesseract.exe`이며 다른 경로는 PATH에 등록합니다.

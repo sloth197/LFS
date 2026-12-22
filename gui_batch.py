@@ -78,6 +78,7 @@ class BatchControls:
                 self.refresh()
             elif line.startswith("분석 중:"):
                 self.progress_current.setText("현재 처리 파일: " + line.split(":", 1)[1].strip())
+                self.refresh()
             elif line and not line.startswith("건너뜀("):
                 self.statusBar().showMessage(line[-220:])
 

@@ -4,6 +4,8 @@ import contextlib
 import json
 import os
 import time
+import math
+import statistics
 from datetime import datetime
 from pathlib import Path
 
@@ -22,21 +24,25 @@ def run(labels_path):
     config = main.load_config()
     config.update(cache_text=False, fallback_model="", skip_completed=False)
     started = time.perf_counter()
-    timings = []
+    timings, errors = [], []
     with open(os.devnull, "w", encoding="utf-8") as sink:
         for i, path in enumerate(labels, 1):
             begin = time.perf_counter()
             try:
                 with contextlib.redirect_stdout(sink):
-                    main.scan(Path(path).parent, config, [Path(path)])
-            except Exception:
-                pass
+                    completed = main.scan(Path(path).parent, config, [Path(path)])
+                if not completed: errors.append({"path": path, "error": "CLASSIFICATION_FAILED"})
+            except Exception as exc:
+                errors.append({"path": path, "error": type(exc).__name__})
             timings.append(time.perf_counter() - begin)
             if i % 25 == 0 or i == len(labels):
                 print(f"{i}/{len(labels)} 경과 {time.perf_counter()-started:.1f}초", flush=True)
     elapsed = time.perf_counter() - started
     result = evaluation.report(labels, main.DB_PATH)
+    ordered = sorted(timings)
     result.update(seconds=elapsed, seconds_per_file=elapsed/len(labels), model=config["ollama_model"],
+                  median_file_seconds=statistics.median(timings),
+                  p95_file_seconds=ordered[math.ceil(.95 * len(ordered)) - 1], errors=errors,
                   max_file_seconds=max(timings), policy_version=main.POLICY_VERSION,
                   config_fingerprint=config_policy.fingerprint(config, main.POLICY_VERSION))
     main.atomic_write(folder / "report.json", json.dumps(result, ensure_ascii=False, indent=2))

@@ -3,7 +3,7 @@ import csv
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QInputDialog,
                                QMessageBox, QPushButton, QTabWidget, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -17,6 +17,7 @@ class ResultsPage:
         self.result_tabs = QTabWidget()
         self.result_tabs.addTab(QWidget(), "완료 (0)")
         self.result_tabs.addTab(QWidget(), "검토 (0)")
+        self.result_tabs.addTab(QWidget(), "실패 (0)")
         # The shared search and table sit below the tab selector.
         self.result_tabs.setMaximumHeight(36)
         self.result_tabs.currentChanged.connect(self.render_results)
@@ -31,6 +32,8 @@ class ResultsPage:
         refresh = QPushButton("새로고침"); refresh.clicked.connect(self.refresh_results); filters.addWidget(refresh)
         layout.addLayout(filters)
         self.result_table = QTableWidget(0, 5)
+        self.result_table.verticalHeader().setStyleSheet(
+            "QHeaderView { background: #c0c0c0; } QHeaderView::section { background: #c0c0c0; color: #000000; }")
         self.result_table.setHorizontalHeaderLabels(["ID", "파일명", "AI 분류", "신뢰도", "처리일"])
         self.result_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.result_table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -39,6 +42,9 @@ class ResultsPage:
         self.result_table.setColumnWidth(1, 280)
         layout.addWidget(self.result_table, 1)
         buttons = QHBoxLayout(); buttons.addStretch()
+        details = QPushButton("검토 사유"); details.clicked.connect(self.result_details); buttons.addWidget(details)
+        revise = QPushButton("분류 수정"); revise.clicked.connect(self.result_revise); buttons.addWidget(revise)
+        approve = QPushButton("선택 승인"); approve.clicked.connect(self.result_approve); buttons.addWidget(approve)
         export = QPushButton("CSV 내보내기"); export.clicked.connect(self.export_results); buttons.addWidget(export)
         back = QPushButton("대시보드로 이동"); back.clicked.connect(lambda: self.nav.setCurrentRow(0)); buttons.addWidget(back)
         layout.addLayout(buttons)
@@ -61,14 +67,18 @@ class ResultsPage:
     def render_results(self, *_):
         if not hasattr(self, "result_table"): return
         done = sum(r["status"] in {"CLASSIFIED", "CONFIRMED"} for r in self.result_rows)
-        review = len(self.result_rows) - done
+        review = sum(r["status"] == "REVIEW_REQUIRED" for r in self.result_rows)
+        failed = len(self.result_rows) - done - review
         self.result_tabs.setTabText(0, f"완료 ({done})")
         self.result_tabs.setTabText(1, f"검토 ({review})")
+        self.result_tabs.setTabText(2, f"실패·기타 ({failed})")
         query = self.result_search.text().strip().casefold()
         category = self.result_category.currentText()
-        is_done = self.result_tabs.currentIndex() == 0
+        tab = self.result_tabs.currentIndex()
+        def matches(status):
+            return (0 if status in {"CLASSIFIED", "CONFIRMED"} else 1 if status == "REVIEW_REQUIRED" else 2) == tab
         self.visible_results = [r for r in self.result_rows
-            if (r["status"] in {"CLASSIFIED", "CONFIRMED"}) == is_done
+            if matches(r["status"])
             and (category == "전체" or r["category"] == category)
             and (not query or query in r["source_path"].casefold())]
         self.result_table.setUpdatesEnabled(False)
@@ -79,6 +89,39 @@ class ResultsPage:
             for j, value in enumerate(values):
                 self.result_table.setItem(i, j, QTableWidgetItem(str(value)))
         self.result_table.setUpdatesEnabled(True)
+
+    def result_selection(self):
+        return [self.visible_results[i] for i in sorted({item.row() for item in self.result_table.selectedItems()})
+                if i < len(self.visible_results)]
+
+    def result_details(self):
+        rows = self.result_selection()
+        if not rows: return QMessageBox.information(self, "알림", "파일을 선택하세요.")
+        with self.db() as db:
+            row = db.execute("SELECT source_path,reason,error,status FROM classifications WHERE id=?", (rows[0]["id"],)).fetchone()
+        if row:
+            box = QMessageBox(self); box.setWindowTitle("분류 정보")
+            box.setTextFormat(Qt.PlainText)
+            box.setText(f"{row['source_path']}\n상태: {row['status']}\n근거: {row['reason'] or row['error'] or '-'}")
+            box.exec()
+
+    def result_revise(self):
+        rows = self.result_selection()
+        if len(rows) != 1: return QMessageBox.information(self, "알림", "수정할 파일 하나를 선택하세요.")
+        categories = self.config["categories"]
+        current = rows[0]["category"]
+        category, ok = QInputDialog.getItem(self, "분류 수정", "카테고리", categories,
+                                            categories.index(current) if current in categories else 0, False)
+        if ok: self.run_cli(["revise", str(rows[0]["id"]), "--category", category])
+
+    def result_approve(self):
+        rows = self.result_selection()
+        ids = [str(r["id"]) for r in rows if r["status"] in {"CLASSIFIED", "REVIEW_REQUIRED"}]
+        if not ids or len(ids) != len(rows):
+            return QMessageBox.information(self, "알림", "승인 가능한 파일을 선택하세요.")
+        if not self.folders_separate(): return
+        if QMessageBox.question(self, "복사 승인", f"선택한 {len(ids)}개 파일을 분류 저장 폴더에 복사할까요?") == QMessageBox.Yes:
+            self.run_cli(["approve", *ids, "--target", self.path_edits[2].text()])
 
     def export_results(self):
         path, _ = QFileDialog.getSaveFileName(self, "검색 결과 CSV 저장", "분류결과.csv", "CSV (*.csv)")

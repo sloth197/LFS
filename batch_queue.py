@@ -137,15 +137,12 @@ def run(store, job):
                 store.audit(db, None, "BATCH_FINISHED", job_id=job, failed=failed)
                 return not failed
             db.execute("UPDATE batch_items SET state='RUNNING',attempts=attempts+1 WHERE job_id=? AND path=?", (job, item["path"]))
-            duplicate = config.get("skip_duplicates", True) and db.execute(
-                "SELECT 1 FROM batch_items WHERE job_id=? AND file_hash=? AND state='DONE' LIMIT 1",
-                (job, item["file_hash"])).fetchone()
         start = time.perf_counter()
         error = None
         try:
             path = Path(item["path"])
             if store.file_hash(path) != item["file_hash"]: raise ValueError("SOURCE_CHANGED")
-            if not duplicate and path not in store.scan(path.parent, config, [path]): error = "CLASSIFICATION_FAILED"
+            if path not in store.scan(path.parent, config, [path]): error = "CLASSIFICATION_FAILED"
             if store.file_hash(path) != item["file_hash"]: raise ValueError("SOURCE_CHANGED")
         except (OSError, ValueError, RuntimeError) as exc:
             error = "SOURCE_CHANGED" if str(exc) == "SOURCE_CHANGED" else type(exc).__name__
@@ -153,7 +150,5 @@ def run(store, job):
         with store.connect() as db:
             db.execute("UPDATE batch_items SET state=?,seconds=?,error=? WHERE job_id=? AND path=?",
                        ("FAILED" if error else "DONE", seconds, error, job, item["path"]))
-            if duplicate and not error:
-                store.audit(db, None, "BATCH_DUPLICATE_SKIPPED", job_id=job, file_hash=item["file_hash"])
             counts = db.execute("SELECT COUNT(*),SUM(state IN ('DONE','FAILED')) FROM batch_items WHERE job_id=?", (job,)).fetchone()
         print(f"QUEUE_PROGRESS {counts[1]} {counts[0]}", flush=True)

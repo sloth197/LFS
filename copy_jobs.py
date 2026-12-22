@@ -2,6 +2,7 @@
 import ctypes
 import os
 import shutil
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -97,9 +98,12 @@ def approve(store, ids, root, categories):
                 job_row = db.execute("SELECT * FROM copy_jobs WHERE job_id=?", (job,)).fetchone()
             finish(store, job_row)
             print(f"복사 완료({record_id}): {destination}")
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             success = False
-            stage(store, job, "NEEDS_REVIEW", type(exc).__name__)
+            try:
+                stage(store, job, "NEEDS_REVIEW", type(exc).__name__)
+            except (OSError, sqlite3.Error):
+                print(f"작업 기록 갱신 실패({job}): 데이터베이스 복구 후 복사 작업을 확인하세요.")
             print(f"승인 실패({record_id}): {exc}")
     return success
 

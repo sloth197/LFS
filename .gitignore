@@ -9,6 +9,11 @@ data/*.db
 data/text_cache/
 data/tessdata/
 data/benchmarks/
+data/korean_*/
+data/validation_*/
+data/load_check/
+data/real_validation/
+data/soak_*/
 data/gui_settings.json
 
 # Local logs and test outputs

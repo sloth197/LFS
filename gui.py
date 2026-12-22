@@ -5,6 +5,7 @@ import sys
 import os
 import shutil
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from contextlib import closing
 from main import init_db, atomic_write
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from gui_batch import BatchControls
 from gui_results import ResultsPage
-from PySide6.QtCore import Qt, QTimer, QProcess
+from PySide6.QtCore import Qt, QTimer, QProcess, QEvent
 from PySide6.QtGui import QColor, QCursor
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -42,7 +43,7 @@ class ClassicTitleBar(QWidget):
         layout = QHBoxLayout(self); layout.setContentsMargins(3, 1, 3, 1); layout.setSpacing(2)
         label = QLabel("📁  LLM File Sorter"); label.setStyleSheet("color:#ffffff;font-weight:bold;")
         layout.addWidget(label); layout.addStretch()
-        for text, slot in [("_", parent.showMinimized), ("□", parent.showMaximized), ("×", parent.close)]:
+        for text, slot in [("_", parent.showMinimized), ("□", parent.toggle_maximized), ("×", parent.close)]:
             button = QPushButton(text); button.setFixedSize(21, 19)
             button.setStyleSheet("""
                 QPushButton { background: #c0c0c0; color: #000000; border: 2px solid;
@@ -50,13 +51,26 @@ class ClassicTitleBar(QWidget):
                 QPushButton:pressed { border-color: #404040 #ffffff #ffffff #404040; }
             """)
             button.clicked.connect(slot); layout.addWidget(button)
+            if text == "□":
+                self.maximize_button = button
+                button.setToolTip("최대화")
+
+    def update_window_state(self):
+        self.maximize_button.setText("▣" if self.parent_window.isMaximized() else "□")
+        self.maximize_button.setToolTip("이전 크기로 복원" if self.parent_window.isMaximized() else "최대화")
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.drag_pos = None
+            self.parent_window.toggle_maximized()
+            event.accept()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.drag_pos = event.globalPosition().toPoint() - self.parent_window.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, event):
-        if self.drag_pos is not None and event.buttons() & Qt.LeftButton:
+        if self.drag_pos is not None and event.buttons() & Qt.LeftButton and not self.parent_window.isMaximized():
             self.parent_window.move(event.globalPosition().toPoint() - self.drag_pos)
 
     def mouseReleaseEvent(self, event):
@@ -64,6 +78,30 @@ class ClassicTitleBar(QWidget):
 
 
 class SorterWindow(ResultsPage, BatchControls, QMainWindow):
+    def toggle_maximized(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "title_bar"):
+            self.title_bar.update_window_state()
+        super().changeEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if all(hasattr(self, name) for name in ("side_nav", "path_grid", "services_layout")):
+            compact = event.size().width() < 1000
+            if getattr(self, "_compact", None) != compact:
+                self._compact = compact
+                self.side_nav.setFixedWidth(150 if compact else 220)
+                self.path_grid.removeItem(self.services_layout)
+                if compact:
+                    self.path_grid.addLayout(self.services_layout, 3, 0, 1, 3)
+                else:
+                    self.path_grid.addLayout(self.services_layout, 0, 3, 3, 1)
+
     def nativeEvent(self, event_type, message):
         if sys.platform == "win32" and not self.isMaximized() and not self.isFullScreen():
             import ctypes
@@ -88,6 +126,7 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
         super().__init__()
         self.setWindowTitle("LFS - LLM File Sorter")
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
+        self.setMinimumSize(760, 520)
         self.resize(1024, 768)
         self.config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         self.watch_process = None
@@ -161,7 +200,7 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
         self.title_bar = ClassicTitleBar(self)
         outer.addWidget(self.title_bar)
         body = QWidget(); body_layout = QHBoxLayout(body); body_layout.setContentsMargins(12, 12, 12, 12)
-        nav = QFrame(); nav.setFixedWidth(220); nav.setObjectName("card"); nav_layout = QVBoxLayout(nav)
+        nav = QFrame(); self.side_nav = nav; nav.setFixedWidth(220); nav.setObjectName("card"); nav_layout = QVBoxLayout(nav)
         title = QLabel("📁  LFS"); title.setStyleSheet("font-size:18px;font-weight:bold;color:#153d70;padding:12px")
         title.setToolTip("LFS - LLM File Sorter")
         nav_layout.addWidget(title)
@@ -178,14 +217,14 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
         refresh_icon.clicked.connect(self.refresh_dashboard)
         header.addWidget(refresh_icon)
 
-        paths = QGridLayout()
+        paths = QGridLayout(); self.path_grid = paths
         self.path_edits = []
         default_output = (Path.home() / "Documents" / "LFS-정리된파일") if runtime.FROZEN else ROOT / "정리된파일"
         defaults = [self.gui_settings.get("input_dir", str(Path.home()/"Downloads")), self.gui_settings.get("staging_dir", str(ROOT/"data"/"text_cache")), self.gui_settings.get("output_dir", str(default_output))]
         for row, label, default in [(0,"감시할 다운로드 폴더",defaults[0]),(1,"텍스트 캐시 폴더",defaults[1]),(2,"분류 저장 폴더",defaults[2])]:
             paths.addWidget(QLabel(label), row, 0); edit = QLineEdit(default); self.path_edits.append(edit); paths.addWidget(edit,row,1)
             button = QPushButton("폴더 선택"); button.clicked.connect(lambda _, e=edit: self.choose_folder(e)); paths.addWidget(button,row,2)
-        services = QVBoxLayout(); self.ollama_label = QLabel(); self.tesseract_label = QLabel(); self.ollama_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter); self.tesseract_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter); services.addWidget(self.ollama_label); services.addWidget(self.tesseract_label)
+        services = QVBoxLayout(); self.services_layout = services; self.ollama_label = QLabel(); self.tesseract_label = QLabel(); self.ollama_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter); self.tesseract_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter); services.addWidget(self.ollama_label); services.addWidget(self.tesseract_label)
         model_row = QHBoxLayout(); model_row.addWidget(QLabel("사용 모델:")); self.model_combo = QComboBox(); self.model_combo.addItem(self.config.get("ollama_model", "qwen3:4b"), self.config.get("ollama_model", "qwen3:4b")); QTimer.singleShot(150, self.load_models); self.model_combo.currentIndexChanged.connect(self.model_changed); self.model_combo.setToolTip("선택한 Ollama 모델을 분류에 사용합니다."); model_row.addWidget(self.model_combo, 1)
         services.addLayout(model_row); paths.addLayout(services,0,3,3,1)
         main.addWidget(self.card(paths))
@@ -209,6 +248,8 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
         main.addLayout(stats)
         main.addWidget(QLabel("현재 작업 파일"))
         self.table = QTableWidget(0, 5)
+        self.table.verticalHeader().setStyleSheet(
+            "QHeaderView { background: #c0c0c0; } QHeaderView::section { background: #c0c0c0; color: #000000; }")
         self.table.setHorizontalHeaderLabels(["ID", "파일명", "AI 분류", "상태", "처리시간"])
         self.table.setColumnHidden(0, True)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -240,7 +281,7 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
         ai.addWidget(QLabel("검토 기준 신뢰도"),2,0); self.threshold_spin=QSpinBox(); self.threshold_spin.setRange(50,100); self.threshold_spin.setSuffix("%"); self.threshold_spin.setValue(round(self.config.get("review_threshold",.90)*100)); ai.addWidget(self.threshold_spin,2,1)
         self.ocr_check=QCheckBox("스캔 PDF 자동 OCR 사용"); self.ocr_check.setChecked(self.config.get("ocr_enabled", True)); ai.addWidget(self.ocr_check,3,0,1,2); ai.addWidget(QLabel("OCR 최대 페이지"),4,0); self.ocr_pages=QSpinBox(); self.ocr_pages.setRange(1,50); self.ocr_pages.setValue(self.config.get("ocr_max_pages",20)); ai.addWidget(self.ocr_pages,4,1); layout.addWidget(self.card(ai))
         self.cache_check = QCheckBox("본문 텍스트를 디스크에 캐시 (민감 정보 포함)"); self.cache_check.setChecked(self.config.get("cache_text", False)); ai.addWidget(self.cache_check, 5, 0, 1, 2)
-        scan = QVBoxLayout(); scan.addWidget(QLabel("스캔 동작")); self.skip_duplicate=QCheckBox("이번 스캔의 동일 내용 파일 건너뛰기"); self.skip_duplicate.setChecked(self.config.get("skip_duplicates", True)); self.skip_done=QCheckBox("이전 분류 완료 파일 건너뛰기"); self.skip_done.setChecked(self.config.get("skip_completed", True)); self.background=QCheckBox("백그라운드로 실행"); self.background.setChecked(True); self.background.setEnabled(False)
+        scan = QVBoxLayout(); scan.addWidget(QLabel("스캔 동작")); self.skip_duplicate=QCheckBox("동일 이름·내용의 기존 분석 재사용"); self.skip_duplicate.setChecked(self.config.get("skip_duplicates", True)); self.skip_done=QCheckBox("이전 분류 완료 파일 건너뛰기"); self.skip_done.setChecked(self.config.get("skip_completed", True)); self.background=QCheckBox("백그라운드로 실행"); self.background.setChecked(True); self.background.setEnabled(False)
         for box in (self.skip_duplicate,self.skip_done,self.background): scan.addWidget(box)
         tools = QHBoxLayout()
         tools.addWidget(QLabel("운영 관리"))
@@ -368,11 +409,12 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
             if not job and not watching:
                 active = db.execute("SELECT id FROM batch_jobs WHERE state IN ('RUNNING','PAUSING','PAUSED') ORDER BY updated_at DESC LIMIT 1").fetchone()
                 if active: job = active["id"]
-            if watching and getattr(self, "watch_started_at", None):
-                rows = db.execute("""SELECT source_path path, CASE WHEN status='FAILED' THEN 'FAILED' ELSE 'DONE' END state,
-                    json_extract(analysis_json,'$.timing.total_seconds') seconds, id record_id,category,
-                    status classification_status FROM classifications WHERE processed_at>=? ORDER BY id DESC""",
-                    (self.watch_started_at,)).fetchall()
+            if watching and getattr(self, "watch_session", None):
+                rows = db.execute("""SELECT w.path,w.state,w.record_id,c.category,c.status classification_status,
+                    json_extract(c.analysis_json,'$.timing.total_seconds') seconds
+                    FROM watch_items w LEFT JOIN classifications c ON c.id=w.record_id
+                    WHERE w.session=? ORDER BY CASE w.state WHEN 'RUNNING' THEN 0 WHEN 'PENDING' THEN 2 ELSE 1 END,w.path""",
+                    (self.watch_session,)).fetchall()
             else: rows = db.execute("""SELECT i.path,i.state,i.seconds,
                 (SELECT c.id FROM classifications c WHERE c.source_path=i.path AND c.file_hash=i.file_hash ORDER BY c.id DESC LIMIT 1) record_id,
                 (SELECT c.category FROM classifications c WHERE c.source_path=i.path AND c.file_hash=i.file_hash ORDER BY c.id DESC LIMIT 1) category,
@@ -382,9 +424,11 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
         self.table.blockSignals(True); self.table.setUpdatesEnabled(False)
         self.table.setRowCount(len(rows))
         done = review = 0
+        running = None
         names = {"RUNNING":"분석 중", "PENDING":"대기", "FAILED":"실패", "DONE":"처리 완료"}
         for i, row in enumerate(rows):
             state = row["state"]
+            if state == "RUNNING": running = row["path"]
             if state in {"DONE","FAILED"}: done += 1
             if state == "FAILED" or (state == "DONE" and row["classification_status"] == "REVIEW_REQUIRED"):
                 review += 1
@@ -398,6 +442,12 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
         self.stat_labels["DONE"].setText(str(done))
         self.stat_labels["REVIEW"].setText(str(review))
         self.stat_labels["REMAINING"].setText(str(len(rows)-done))
+        if watching:
+            self.progress_title.setText("폴더 감시 중")
+            self.progress_count.setText(f"처리 파일: {done} / {len(rows)}")
+            self.progress_bar.setValue(int(100 * done / len(rows)) if rows else 0)
+            self.progress_current.setText("현재 처리 파일: " + (Path(running).name if running else "-"))
+            self.progress_elapsed.setText("경과 시간: -   예상 남은 시간: -")
         if hasattr(self, "results_panel") and self.nav.currentRow() == 1: self.refresh_results()
 
     def refresh_dashboard(self):
@@ -496,6 +546,7 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
                 self.watch_process.kill(); self.watch_process.wait()
             self.watch_process = None
             self.watch_button.setText("감시 시작"); self.watch_label.setText("●  감시 중지")
+            self.reset_watch_display()
             self.statusBar().showMessage("폴더 감시를 중지했습니다.")
         else:
             if self.scan_process and self.scan_process.state() != QProcess.NotRunning:
@@ -506,15 +557,23 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
             self.save_settings()
             log_dir = ROOT / "data"; log_dir.mkdir(parents=True, exist_ok=True)
             self.queue_id = None
-            self.watch_started_at = datetime.now(timezone.utc).isoformat()
+            self.watch_session = uuid.uuid4().hex
             try:
                 with (log_dir / "watch.log").open("ab") as log:
-                    self.watch_process = subprocess.Popen(runtime.cli_command(["watch", "--input", self.path_edits[0].text()]), cwd=ROOT, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                    self.watch_process = subprocess.Popen(runtime.cli_command(["watch", "--input", self.path_edits[0].text(), "--session", self.watch_session]), cwd=ROOT, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             except OSError as exc:
                 return QMessageBox.warning(self, "감시 시작 실패", str(exc))
             self.watch_button.setText("감시 중지"); self.watch_label.setText("●  감시 시작 중")
             self.refresh()
             QTimer.singleShot(500, self.check_watch)
+
+    def reset_watch_display(self):
+        self.progress_title.setText("스캔 대기 중")
+        self.progress_count.setText("처리 파일: 0 / 0")
+        self.progress_bar.setValue(0)
+        self.progress_current.setText("현재 처리 파일: -")
+        self.progress_elapsed.setText("경과 시간: -   예상 남은 시간: -")
+        self.refresh()
 
     def check_watch(self):
         if self.watch_process and self.watch_process.poll() is None:
@@ -522,10 +581,12 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
         elif self.watch_process:
             self.watch_process = None; self.watch_button.setText("감시 시작")
             self.watch_label.setText("●  감시 중지")
+            self.reset_watch_display()
             self.statusBar().showMessage("감시 종료됨. data/watch.log를 확인하세요.")
         if self.watch_process:
             with self.db() as db:
-                state = tuple(db.execute("SELECT COUNT(*), MAX(id), SUM(CASE WHEN status='CONFIRMED' THEN 1 ELSE 0 END) FROM classifications").fetchone())
+                state = tuple(db.execute("SELECT COUNT(*),MAX(updated_at) FROM watch_items WHERE session=?",
+                                         (self.watch_session,)).fetchone())
             if state != self.last_db_state:
                 self.last_db_state = state
                 self.refresh()
@@ -594,7 +655,12 @@ class SorterWindow(ResultsPage, BatchControls, QMainWindow):
     def revise(self):
         record_id = self.selected_id()
         if record_id is None: return QMessageBox.information(self,"알림","수정할 파일을 선택하세요.")
-        category, accepted = QInputDialog.getItem(self, "분류 수정", "카테고리:", self.config["categories"], 0, False)
+        with self.db() as db:
+            row = db.execute("SELECT category FROM classifications WHERE id=?", (record_id,)).fetchone()
+        categories = self.config["categories"]
+        current = row["category"] if row else None
+        category, accepted = QInputDialog.getItem(self, "분류 수정", "카테고리:", categories,
+                                                 categories.index(current) if current in categories else 0, False)
         if accepted: self.run_cli(["revise", str(record_id), "--category", category])
 
 

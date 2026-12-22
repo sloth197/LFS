@@ -4,6 +4,8 @@ import io
 import json
 import os
 import time
+import math
+import statistics
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -98,14 +100,17 @@ def main_benchmark():
     print(f"문서 {len(samples)}개 생성 완료. 생성 {generation:.1f}초. 분류 시작.", flush=True)
     started = time.perf_counter()
     errors = 0
+    timings = []
     with open(os.devnull, "w", encoding="utf-8") as sink:
         for i, (path, expected) in enumerate(samples, 1):
+            file_started = time.perf_counter()
             try:
                 with contextlib.redirect_stdout(sink):
                     done = main.scan(path.parent, config, [path])
                 if not done: errors += 1
             except Exception:
                 errors += 1
+            timings.append(time.perf_counter() - file_started)
             if i % 10 == 0 or i == len(samples):
                 elapsed = time.perf_counter() - started
                 print(f"{i}/{len(samples)} 완료, 실패 {errors}, 경과 {elapsed:.1f}초", flush=True)
@@ -118,9 +123,13 @@ def main_benchmark():
                             "status": row["status"] if row else "MISSING",
                             "confidence": row["confidence"] if row else None})
     correct = sum(r["actual"] == r["expected"] for r in results)
+    ordered = sorted(timings)
+    false_pass = sum(r["status"] == "CLASSIFIED" and r["actual"] != r["expected"] for r in results)
     report = {"count": len(samples), "generation_seconds": generation, "classification_seconds": elapsed,
               "seconds_per_file": elapsed / len(samples), "correct": correct,
               "accuracy": correct / len(samples), "statuses": dict(Counter(r["status"] for r in results)),
+              "false_pass_count": false_pass, "median_file_seconds": statistics.median(timings),
+              "p95_file_seconds": ordered[math.ceil(.95 * len(ordered)) - 1],
               "model": config["ollama_model"], "results": results}
     (run / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"측정 완료: 분류 {elapsed:.1f}초, 정확도 {correct}/{len(samples)}, 상태 {report['statuses']}", flush=True)

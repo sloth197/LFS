@@ -83,9 +83,8 @@ class OperationsTests(unittest.TestCase):
             db.execute("UPDATE batch_jobs SET state='PAUSED',owner_pid=NULL WHERE id=?", (first,))
         with patch.object(main, "scan", side_effect=lambda f, c, p: set(p)) as scan:
             self.assertTrue(batch_queue.run(main, second))
-            self.assertEqual(scan.call_count, 3)
-        with main.connect() as db:
-            self.assertTrue(db.execute("SELECT 1 FROM audit_events WHERE event='BATCH_DUPLICATE_SKIPPED'").fetchone())
+            self.assertEqual(scan.call_count, 4)
+            self.assertIn(self.source / "duplicate.txt", [call.args[2][0] for call in scan.call_args_list])
 
     def test_invalid_config_pauses_after_current_file(self):
         job = batch_queue.enqueue(main, self.source, self.config)

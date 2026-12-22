@@ -67,6 +67,21 @@ class GuiTests(unittest.TestCase):
         self.assertIn("중지", self.window.watch_label.text())
         self.assertIsNone(self.window.watch_process)
 
+    def test_maximize_restore_and_compact_layout(self):
+        self.window.show()
+        self.app.processEvents()
+        self.window.title_bar.maximize_button.click()
+        self.app.processEvents()
+        self.assertTrue(self.window.isMaximized())
+        self.window.title_bar.maximize_button.click()
+        self.app.processEvents()
+        self.assertFalse(self.window.isMaximized())
+        self.window.resize(800, 560)
+        self.app.processEvents()
+        self.assertLess(self.window.width(), 1000)
+        self.assertTrue(self.window._compact)
+        self.assertEqual(self.window.side_nav.width(), 150)
+
     def test_operations_dialogs(self):
         category = gui_tools.CategoryDialog(main.load_config(), set(), self.window)
         self.assertGreater(category.table.rowCount(), 0)
