@@ -38,7 +38,7 @@ ollama pull qwen3:4b
 .\.venv\Scripts\python.exe gui.py
 ~~~
 
-## 사용 방법
+## 실제 사용 방법
 
 1. 입력 폴더와 분류 저장 폴더를 지정합니다.
 2. 사용할 로컬 모델을 선택합니다.
@@ -72,6 +72,6 @@ PyInstaller와 Inno Setup 6으로 설치 파일을 빌드할 수 있습니다.
 
 ## 운영 문서
 
-- [업무 사용 안내](BUSINESS_RUNBOOK.md)
+- [실제 사용 안내](BUSINESS_RUNBOOK.md)
 - [분류·보안·복구 기준](BUSINESS_CONTROLS.md)
 - [Windows 배포 안내](installer/README.md)
